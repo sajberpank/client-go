@@ -21,6 +21,12 @@ type SearchService struct {
 	Documents *DocumentsService
 }
 
+const (
+	decayTypeExponential = "exponential"
+	decayTypeLinear      = "linear"
+	decayTypeGaussian    = "gaussian"
+)
+
 // DecayType represents temporal score decay algorithm.
 type DecayType struct{ v string }
 
@@ -41,7 +47,7 @@ func (d *DecayType) UnmarshalText(b []byte) error {
 	}
 	s := string(b)
 	switch s {
-	case DecayTypeExponential.v, DecayTypeLinear.v, DecayTypeGaussian.v:
+	case decayTypeExponential, decayTypeLinear, decayTypeGaussian:
 		d.v = s
 		return nil
 	default:
@@ -51,9 +57,9 @@ func (d *DecayType) UnmarshalText(b []byte) error {
 
 // Supported temporal score decay algorithms.
 var (
-	DecayTypeExponential = DecayType{"exponential"}
-	DecayTypeLinear      = DecayType{"linear"}
-	DecayTypeGaussian    = DecayType{"gaussian"}
+	DecayTypeExponential = DecayType{decayTypeExponential}
+	DecayTypeLinear      = DecayType{decayTypeLinear}
+	DecayTypeGaussian    = DecayType{decayTypeGaussian}
 )
 
 // TemporalOptions controls temporal scoring for documents with a DocumentTime.
@@ -171,12 +177,12 @@ type encryptedPayloadBody struct {
 }
 
 type keyEnvelopeBody struct {
-	KeyID           string `json:"key_id"`
-	EncapsulatedKey string `json:"encapsulated_key"`
-	Ciphertext      string `json:"ciphertext"`
-	KEM             string `json:"kem,omitempty"`
-	KDF             string `json:"kdf,omitempty"`
-	AEAD            string `json:"aead,omitempty"`
+	KeyID           string   `json:"key_id"`
+	EncapsulatedKey string   `json:"encapsulated_key"`
+	Ciphertext      string   `json:"ciphertext"`
+	KEM             HPKEKEM  `json:"kem,omitzero"`
+	KDF             HPKEKDF  `json:"kdf,omitzero"`
+	AEAD            HPKEAEAD `json:"aead,omitzero"`
 }
 
 type encryptedKeywordBody struct {
@@ -253,9 +259,9 @@ func toKeyEnvelope(body *keyEnvelopeBody) *KeyEnvelope {
 		KeyID:           body.KeyID,
 		EncapsulatedKey: body.EncapsulatedKey,
 		Ciphertext:      body.Ciphertext,
-		KEM:             HPKEKEM{v: body.KEM},
-		KDF:             HPKEKDF{v: body.KDF},
-		AEAD:            HPKEAEAD{v: body.AEAD},
+		KEM:             body.KEM,
+		KDF:             body.KDF,
+		AEAD:            body.AEAD,
 	}
 }
 
@@ -276,15 +282,8 @@ func toSearchResult(body searchResultBody) SearchResult {
 		keywords = make([]EncryptedKeyword, len(body.EncryptedKeywords))
 		for i, kw := range body.EncryptedKeywords {
 			var ke KeyEnvelope
-			if kw.KeyEnvelope != nil {
-				ke = KeyEnvelope{
-					KeyID:           kw.KeyEnvelope.KeyID,
-					EncapsulatedKey: kw.KeyEnvelope.EncapsulatedKey,
-					Ciphertext:      kw.KeyEnvelope.Ciphertext,
-					KEM:             HPKEKEM{v: kw.KeyEnvelope.KEM},
-					KDF:             HPKEKDF{v: kw.KeyEnvelope.KDF},
-					AEAD:            HPKEAEAD{v: kw.KeyEnvelope.AEAD},
-				}
+			if kwEnv := toKeyEnvelope(kw.KeyEnvelope); kwEnv != nil {
+				ke = *kwEnv
 			}
 			keywords[i] = EncryptedKeyword{
 				Payload: EncryptedPayload{
@@ -337,7 +336,7 @@ func (r *SearchResult) decryptSymmetricKey(priv hpke.PrivateKey, opts ...Decrypt
 	if r.KeyEnvelope == nil {
 		return nil, fmt.Errorf("missing key envelope for result %q", r.ID)
 	}
-	symKey, err := r.KeyEnvelope.DecryptKey(priv, r.KeyEnvelope.KeyID, opts...)
+	symKey, err := r.KeyEnvelope.decryptKey(priv, r.KeyEnvelope.KeyID, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt symmetric key: %w", err)
 	}
@@ -361,7 +360,7 @@ func (r *SearchResult) DecryptText(priv hpke.PrivateKey, opts ...DecryptOption) 
 		return "", err
 	}
 	defer clear(symKey)
-	b, err := r.EncryptedText.Decrypt(symKey, buildAAD("text", r.docNamespace(), r.ID))
+	b, err := r.EncryptedText.decrypt(symKey, buildAAD("text", r.docNamespace(), r.ID))
 	if err != nil {
 		return "", err
 	}
@@ -380,7 +379,7 @@ func (r *SearchResult) DecryptReferences(priv hpke.PrivateKey, opts ...DecryptOp
 	defer clear(symKey)
 	refs := make([]string, 0, len(r.EncryptedReferences))
 	for i, encRef := range r.EncryptedReferences {
-		b, err := encRef.Decrypt(symKey, buildAAD("ref", r.docNamespace(), r.ID, strconv.Itoa(i)))
+		b, err := encRef.decrypt(symKey, buildAAD("ref", r.docNamespace(), r.ID, strconv.Itoa(i)))
 		if err != nil {
 			return nil, fmt.Errorf("decrypt reference %d: %w", i, err)
 		}
@@ -417,7 +416,7 @@ func (r *SearchResult) DecryptFields(priv hpke.PrivateKey, opts ...DecryptOption
 	defer clear(symKey)
 	fields := make(map[string]string, len(r.EncryptedFields))
 	for name, encField := range r.EncryptedFields {
-		b, err := encField.Decrypt(symKey, buildAAD("field", r.docNamespace(), r.ID, name))
+		b, err := encField.decrypt(symKey, buildAAD("field", r.docNamespace(), r.ID, name))
 		if err != nil {
 			return nil, fmt.Errorf("decrypt field %q: %w", name, err)
 		}

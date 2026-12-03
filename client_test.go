@@ -181,7 +181,7 @@ func TestKeysService(t *testing.T) {
 		})
 
 		k, err := c.Search.Keys.Add(ctx, client.AddKeyOptions{
-			Name:      "test-key",
+			Name:      "  test-key  ",
 			PublicKey: pubBytes,
 		})
 		if err != nil {
@@ -190,21 +190,52 @@ func TestKeysService(t *testing.T) {
 		if k.Name != "test-key" {
 			t.Errorf("got name %q, want test-key", k.Name)
 		}
+		if receivedBody["name"] != "test-key" {
+			t.Errorf("expected trimmed wire name test-key, got %v", receivedBody["name"])
+		}
 		if receivedAuth != "Bearer "+testAPIKey {
 			t.Errorf("unexpected auth header: %q", receivedAuth)
 		}
 		if receivedUserAgent == "" {
 			t.Error("expected user-agent to be set")
 		}
+
+		// Local validation must fail closed without calling server
+		cNoCall, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			t.Fatalf("unexpected HTTP call %s %s for invalid AddKeyOptions", r.Method, r.URL.Path)
+		})
+		if _, err := cNoCall.Search.Keys.Add(ctx, client.AddKeyOptions{Name: "k1"}); err == nil {
+			t.Error("expected error for empty PublicKey")
+		}
+		if _, err := cNoCall.Search.Keys.Add(ctx, client.AddKeyOptions{Name: "k1", PublicKey: []byte("bad-key")}); err == nil {
+			t.Error("expected error for malformed PublicKey")
+		}
+		if _, err := cNoCall.Search.Keys.Add(ctx, client.AddKeyOptions{
+			Name:      "k1",
+			PublicKey: pubBytes,
+			KEM:       client.HPKEKEMMLKEM1024P384,
+		}); err == nil {
+			t.Error("expected error for MLKEM768 key paired with MLKEM1024 KEM")
+		}
 	})
 
 	t.Run("Get", func(t *testing.T) {
 		c, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/v1/search/keys/test-key" {
+			switch r.URL.Path {
+			case "/v1/search/keys/test-key":
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"name":       "test-key",
 					"public_key": base64.StdEncoding.EncodeToString(pubBytes),
 					"kem":        "HPKE_KEM_MLKEM768_X25519",
+					"kdf":        "HPKE_KDF_HKDF_SHA256",
+					"aead":       "HPKE_AEAD_CHACHA20_POLY1305",
+				})
+				return
+			case "/v1/search/keys/bad-kem-key":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"name":       "bad-kem-key",
+					"public_key": base64.StdEncoding.EncodeToString(pubBytes),
+					"kem":        "HPKE_KEM_DHKEM_X25519_HKDF_SHA256",
 					"kdf":        "HPKE_KDF_HKDF_SHA256",
 					"aead":       "HPKE_AEAD_CHACHA20_POLY1305",
 				})
@@ -219,6 +250,9 @@ func TestKeysService(t *testing.T) {
 		}
 		if k.Name != "test-key" {
 			t.Errorf("got name %q, want test-key", k.Name)
+		}
+		if _, err := c.Search.Keys.Get(ctx, "bad-kem-key"); err == nil {
+			t.Error("expected Keys.Get to reject classical KEM enum in wire JSON")
 		}
 	})
 
@@ -808,11 +842,11 @@ func TestSearchService(t *testing.T) {
 		}
 
 		// Decrypt key
-		decKey, err := res.KeyEnvelope.DecryptKey(priv, "test-key")
+		decKey, err := client.DecryptKeyEnvelope(res.KeyEnvelope, priv, "test-key")
 		if err != nil {
 			t.Fatalf("decrypt key failed: %v", err)
 		}
-		decrypted, err := res.EncryptedText.Decrypt(decKey, textAAD)
+		decrypted, err := client.DecryptPayload(res.EncryptedText, decKey, textAAD)
 		if err != nil {
 			t.Fatalf("decrypt payload failed: %v", err)
 		}
@@ -851,7 +885,7 @@ func TestSearchService(t *testing.T) {
 		ring := client.Keyring{
 			"test-key": priv,
 		}
-		ringKey, err := ring.Decrypt(res.KeyEnvelope)
+		ringKey, err := client.KeyringDecrypt(ring, res.KeyEnvelope)
 		if err != nil {
 			t.Fatalf("keyring DecryptKey failed: %v", err)
 		}
@@ -861,7 +895,7 @@ func TestSearchService(t *testing.T) {
 
 		// Test Keyring missing key
 		emptyRing := client.Keyring{}
-		if _, err := emptyRing.Decrypt(res.KeyEnvelope); err == nil {
+		if _, err := client.KeyringDecrypt(emptyRing, res.KeyEnvelope); err == nil {
 			t.Errorf("expected error for missing key in keyring, got nil")
 		}
 	})
@@ -1107,6 +1141,10 @@ func TestErrors(t *testing.T) {
 	})
 
 	t.Run("Conflict with and without message", func(t *testing.T) {
+		_, conflictPub, err := client.GenerateKey()
+		if err != nil {
+			t.Fatalf("generate key: %v", err)
+		}
 		c1, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusConflict)
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -1115,7 +1153,7 @@ func TestErrors(t *testing.T) {
 			})
 		})
 
-		_, err := c1.Search.Keys.Add(ctx, client.AddKeyOptions{Name: "existing-key"})
+		_, err = c1.Search.Keys.Add(ctx, client.AddKeyOptions{Name: "existing-key", PublicKey: conflictPub})
 		if !errors.Is(err, client.ErrConflict) {
 			t.Errorf("expected ErrConflict, got %v", err)
 		}
@@ -1127,7 +1165,7 @@ func TestErrors(t *testing.T) {
 		c2, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusConflict)
 		})
-		_, err = c2.Search.Keys.Add(ctx, client.AddKeyOptions{Name: "existing-key"})
+		_, err = c2.Search.Keys.Add(ctx, client.AddKeyOptions{Name: "existing-key", PublicKey: conflictPub})
 		if !errors.Is(err, client.ErrConflict) {
 			t.Errorf("expected ErrConflict, got %v", err)
 		}
@@ -1350,38 +1388,38 @@ func TestConvenienceCryptoFunctions(t *testing.T) {
 		t.Fatalf("encrypt key: %v", err)
 	}
 
-	t.Run("EncryptedPayload.Decrypt success", func(t *testing.T) {
-		pt, err := payload.Decrypt(symKey, sampleAAD)
+	t.Run("EncryptedPayload.decrypt success", func(t *testing.T) {
+		pt, err := client.DecryptPayload(payload, symKey, sampleAAD)
 		if err != nil {
-			t.Fatalf("Decrypt failed: %v", err)
+			t.Fatalf("decrypt failed: %v", err)
 		}
 		if string(pt) != "Secret text content" {
 			t.Errorf("got %q, want %q", string(pt), "Secret text content")
 		}
 	})
 
-	t.Run("EncryptedPayload.Decrypt nil payload", func(t *testing.T) {
+	t.Run("EncryptedPayload.decrypt nil payload", func(t *testing.T) {
 		var nilPayload *client.EncryptedPayload
-		if _, err := nilPayload.Decrypt(symKey, sampleAAD); err == nil {
+		if _, err := client.DecryptPayload(nilPayload, symKey, sampleAAD); err == nil {
 			t.Error("expected error for nil payload, got nil")
 		}
 	})
 
-	t.Run("EncryptedPayload.Decrypt invalid key length", func(t *testing.T) {
-		if _, err := payload.Decrypt([]byte("short"), sampleAAD); err == nil {
+	t.Run("EncryptedPayload.decrypt invalid key length", func(t *testing.T) {
+		if _, err := client.DecryptPayload(payload, []byte("short"), sampleAAD); err == nil {
 			t.Error("expected error for short key, got nil")
 		}
 	})
 
-	t.Run("KeyEnvelope.DecryptKey success and expectedKeyID check", func(t *testing.T) {
-		decSymKey, err := keyEnvelope.DecryptKey(priv, "key-1")
+	t.Run("KeyEnvelope.decryptKey success and expectedKeyID check", func(t *testing.T) {
+		decSymKey, err := client.DecryptKeyEnvelope(keyEnvelope, priv, "key-1")
 		if err != nil {
-			t.Fatalf("DecryptKey failed: %v", err)
+			t.Fatalf("decryptKey failed: %v", err)
 		}
 		if string(decSymKey) != string(symKey) {
 			t.Errorf("got %q, want %q", string(decSymKey), string(symKey))
 		}
-		if _, err := keyEnvelope.DecryptKey(priv, "wrong-key"); err == nil {
+		if _, err := client.DecryptKeyEnvelope(keyEnvelope, priv, "wrong-key"); err == nil {
 			t.Error("expected error for mismatched expectedKeyID, got nil")
 		}
 	})
@@ -1570,25 +1608,25 @@ func TestConvenienceCryptoFunctions(t *testing.T) {
 			t.Errorf("got %v, want [Secret text content]", kws)
 		}
 
-		// Succeeds with Keyring.Decrypt and custom DecryptOptions:
+		// Succeeds with Keyring.decrypt and custom DecryptOptions:
 		ring := client.Keyring{"mlkem1024-key": mlkem1024Priv}
-		ringKey, err := ring.Decrypt(mlkem1024Env, customSuite, customInfo)
+		ringKey, err := client.KeyringDecrypt(ring, mlkem1024Env, customSuite, customInfo)
 		if err != nil {
-			t.Fatalf("Keyring.Decrypt failed: %v", err)
+			t.Fatalf("KeyringDecrypt failed: %v", err)
 		}
 		if string(ringKey) != string(symKey) {
 			t.Errorf("got %q, want %q", string(ringKey), string(symKey))
 		}
 	})
 
-	t.Run("Keyring.DecryptKey success and missing key", func(t *testing.T) {
+	t.Run("Keyring.decrypt success and missing key", func(t *testing.T) {
 		ring := client.Keyring{
 			"key-1": priv,
 		}
 
-		pt, err := ring.Decrypt(keyEnvelope)
+		pt, err := client.KeyringDecrypt(ring, keyEnvelope)
 		if err != nil {
-			t.Fatalf("keyring DecryptKey failed: %v", err)
+			t.Fatalf("keyring decrypt failed: %v", err)
 		}
 		if string(pt) != string(symKey) {
 			t.Errorf("got %q, want %q", string(pt), string(symKey))
@@ -1600,22 +1638,17 @@ func TestConvenienceCryptoFunctions(t *testing.T) {
 			EncapsulatedKey: keyEnvelope.EncapsulatedKey,
 			Ciphertext:      keyEnvelope.Ciphertext,
 		}
-		if _, err := ring.Decrypt(missingKey); err == nil {
+		if _, err := client.KeyringDecrypt(ring, missingKey); err == nil {
 			t.Error("expected error for missing key in keyring, got nil")
 		}
 
 		// Nil payload in keyring
-		if _, err := ring.Decrypt(nil); err == nil {
+		if _, err := client.KeyringDecrypt(ring, nil); err == nil {
 			t.Error("expected error for nil key, got nil")
 		}
 	})
 
-	t.Run("DecryptKey fail-closed suite and KEM policy checks", func(t *testing.T) {
-		var invalidKEM, invalidKDF, invalidAEAD client.HPKEKEM
-		_ = invalidKEM // construct via UnmarshalText below or json
-		_ = invalidKDF
-		_ = invalidAEAD
-
+	t.Run("decryptKey fail-closed suite and KEM policy checks", func(t *testing.T) {
 		// Reject classical X25519 private key
 		x25519Raw, err := ecdh.X25519().GenerateKey(rand.Reader)
 		if err != nil {
@@ -1626,53 +1659,75 @@ func TestConvenienceCryptoFunctions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("new classical hpke private key: %v", err)
 		}
-		if _, err := keyEnvelope.DecryptKey(classicalPriv, "key-1"); err == nil {
-			t.Error("expected DecryptKey to reject classical X25519 private key")
+		if _, err := client.DecryptKeyEnvelope(keyEnvelope, classicalPriv, "key-1"); err == nil {
+			t.Error("expected decryptKey to reject classical X25519 private key")
+		}
+		if _, err := client.NewKeyEnvelopeWithSuite(x25519Raw.PublicKey().Bytes(), "k", symKey, x25519KEM, hpke.HKDFSHA256(), hpke.ChaCha20Poly1305(), client.DefaultPayloadInfo()); err == nil {
+			t.Error("expected NewKeyEnvelopeWithSuite to reject classical KEM")
+		}
+		if _, err := client.NewKeyEnvelopeWithSuite(pubBytes, "k", symKey, hpke.MLKEM768X25519(), hpke.HKDFSHA256(), hpke.AES128GCM(), client.DefaultPayloadInfo()); err == nil {
+			t.Error("expected NewKeyEnvelopeWithSuite to reject sub-256-bit AEAD")
 		}
 
 		// Reject disallowed WithSuite AEAD (AES128GCM)
-		if _, err := keyEnvelope.DecryptKey(priv, "key-1", client.WithSuite(hpke.HKDFSHA256(), hpke.AES128GCM())); err == nil {
-			t.Error("expected DecryptKey to reject sub-256-bit AEAD in WithSuite")
+		if _, err := client.DecryptKeyEnvelope(keyEnvelope, priv, "key-1", client.WithSuite(hpke.HKDFSHA256(), hpke.AES128GCM())); err == nil {
+			t.Error("expected decryptKey to reject sub-256-bit AEAD in WithSuite")
 		}
 
 		// Reject WithSuite disagreeing with envelope KDF/AEAD
-		if _, err := keyEnvelope.DecryptKey(priv, "key-1", client.WithSuite(hpke.HKDFSHA512(), hpke.ChaCha20Poly1305())); err == nil {
-			t.Error("expected DecryptKey to reject WithSuite KDF mismatch against envelope")
+		if _, err := client.DecryptKeyEnvelope(keyEnvelope, priv, "key-1", client.WithSuite(hpke.HKDFSHA512(), hpke.ChaCha20Poly1305())); err == nil {
+			t.Error("expected decryptKey to reject WithSuite KDF mismatch against envelope")
 		}
-		if _, err := keyEnvelope.DecryptKey(priv, "key-1", client.WithSuite(hpke.HKDFSHA256(), hpke.AES256GCM())); err == nil {
-			t.Error("expected DecryptKey to reject WithSuite AEAD mismatch against envelope")
+		if _, err := client.DecryptKeyEnvelope(keyEnvelope, priv, "key-1", client.WithSuite(hpke.HKDFSHA256(), hpke.AES256GCM())); err == nil {
+			t.Error("expected decryptKey to reject WithSuite AEAD mismatch against envelope")
 		}
 
 		// Reject envelope KEM disagreeing with private key KEM
 		mismatchEnv := *keyEnvelope
 		mismatchEnv.KEM = client.HPKEKEMMLKEM1024P384
-		if _, err := mismatchEnv.DecryptKey(priv, "key-1"); err == nil {
-			t.Error("expected DecryptKey to reject envelope KEM mismatch against private key")
+		if _, err := client.DecryptKeyEnvelope(&mismatchEnv, priv, "key-1"); err == nil {
+			t.Error("expected decryptKey to reject envelope KEM mismatch against private key")
 		}
 
-		// Reject unrecognized/unspecified envelope KDF and AEAD strings delivered in wire JSON
-		badSuiteSearch := func(field, val string) client.KeyEnvelope {
-			raw := `{"key_id":"key-1","encapsulated_key":"` + keyEnvelope.EncapsulatedKey + `","ciphertext":"` + keyEnvelope.Ciphertext + `","kem":"HPKE_KEM_MLKEM768_X25519","kdf":"HPKE_KDF_HKDF_SHA256","aead":"HPKE_AEAD_CHACHA20_POLY1305"}`
-			var m map[string]string
-			_ = json.Unmarshal([]byte(raw), &m)
-			m[field] = val
-			b, _ := json.Marshal(m)
-			var sr client.SearchResponse
-			srv, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"results":[{"id":"d","namespace":"ns","category":"c","key_envelope":` + string(b) + `}]}`))
-			})
-			srp, err := srv.Search.Query(context.Background(), client.SearchOptions{
-				Namespace:  "ns",
-				Categories: []string{"c"},
-				Query:      "q",
-			})
-			if err != nil {
-				t.Fatalf("query failed: %v", err)
+		// Reject omitted/empty KEM, KDF, or AEAD on KeyEnvelope
+		for _, tc := range []struct {
+			name string
+			mod  func(*client.KeyEnvelope)
+		}{
+			{"empty kem", func(e *client.KeyEnvelope) { e.KEM = client.HPKEKEM{} }},
+			{"empty kdf", func(e *client.KeyEnvelope) { e.KDF = client.HPKEKDF{} }},
+			{"empty aead", func(e *client.KeyEnvelope) { e.AEAD = client.HPKEAEAD{} }},
+		} {
+			omitted := *keyEnvelope
+			tc.mod(&omitted)
+			if _, err := client.DecryptKeyEnvelope(&omitted, priv, "key-1"); err == nil {
+				t.Errorf("expected decryptKey to fail closed for %s", tc.name)
 			}
-			sr = *srp
-			return *sr.Results[0].KeyEnvelope
 		}
+
+		// Pin expected key ID via WithExpectedKeyID on single-key SearchResult and EncryptedKeyword helpers
+		pinnedRes := client.SearchResult{
+			ID:            "DOC-PIN",
+			KeyEnvelope:   keyEnvelope,
+			EncryptedText: sealPayload(client.BuildAAD("text", "", "DOC-PIN")),
+			EncryptedKeywords: []client.EncryptedKeyword{
+				{
+					Payload:     *sealPayload(client.BuildAAD("keyword")),
+					KeyEnvelope: *keyEnvelope,
+				},
+			},
+		}
+		if _, err := pinnedRes.DecryptText(priv, client.WithExpectedKeyID("key-1")); err != nil {
+			t.Errorf("WithExpectedKeyID matching key failed: %v", err)
+		}
+		if _, err := pinnedRes.DecryptText(priv, client.WithExpectedKeyID("other-key")); err == nil {
+			t.Error("expected SearchResult.DecryptText with mismatched WithExpectedKeyID to fail")
+		}
+		if _, err := pinnedRes.EncryptedKeywords[0].Decrypt(priv, client.WithExpectedKeyID("other-key")); err == nil {
+			t.Error("expected EncryptedKeyword.Decrypt with mismatched WithExpectedKeyID to fail")
+		}
+
+		// Reject unrecognized/unspecified suite enum strings at wire JSON decode time
 		for _, tc := range []struct {
 			field string
 			val   string
@@ -1684,9 +1739,21 @@ func TestConvenienceCryptoFunctions(t *testing.T) {
 			{"aead", "HPKE_AEAD_AES_128_GCM"},
 			{"aead", "HPKE_AEAD_UNSPECIFIED"},
 		} {
-			badEnv := badSuiteSearch(tc.field, tc.val)
-			if _, err := badEnv.DecryptKey(priv, "key-1"); err == nil {
-				t.Errorf("expected DecryptKey to fail closed for %s=%q", tc.field, tc.val)
+			raw := `{"key_id":"key-1","encapsulated_key":"` + keyEnvelope.EncapsulatedKey + `","ciphertext":"` + keyEnvelope.Ciphertext + `","kem":"HPKE_KEM_MLKEM768_X25519","kdf":"HPKE_KDF_HKDF_SHA256","aead":"HPKE_AEAD_CHACHA20_POLY1305"}`
+			var m map[string]string
+			_ = json.Unmarshal([]byte(raw), &m)
+			m[tc.field] = tc.val
+			b, _ := json.Marshal(m)
+			srv, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"results":[{"id":"d","namespace":"ns","category":"c","key_envelope":` + string(b) + `}]}`))
+			})
+			if _, err := srv.Search.Query(context.Background(), client.SearchOptions{
+				Namespace:  "ns",
+				Categories: []string{"c"},
+				Query:      "q",
+			}); err == nil {
+				t.Errorf("expected Search.Query to reject wire enum %s=%q at JSON unmarshal time", tc.field, tc.val)
 			}
 		}
 	})
@@ -1854,6 +1921,9 @@ func TestKeysService_Rotate(t *testing.T) {
 							"key_id":           oldKeyEnvelope.KeyID,
 							"encapsulated_key": oldKeyEnvelope.EncapsulatedKey,
 							"ciphertext":       oldKeyEnvelope.Ciphertext,
+							"kem":              oldKeyEnvelope.KEM,
+							"kdf":              oldKeyEnvelope.KDF,
+							"aead":             oldKeyEnvelope.AEAD,
 						},
 					},
 				},
@@ -1881,6 +1951,7 @@ func TestKeysService_Rotate(t *testing.T) {
 		OldKeyName:    "old-key",
 		NewKeyName:    "new-key",
 		OldPrivateKey: oldPriv,
+		NewPublicKey:  newPub,
 		ProgressCallback: func(count int) {
 			progressNotified = count
 		},
@@ -1895,14 +1966,57 @@ func TestKeysService_Rotate(t *testing.T) {
 		t.Errorf("expected progressNotified 1, got %d", progressNotified)
 	}
 
-	// Test that missing new key fails early before rotation
+	// Test that missing NewPublicKey, same key name, missing new key fail early
+	if _, err := c.Search.Keys.Rotate(ctx, client.RotateOptions{
+		OldKeyName:    "old-key",
+		NewKeyName:    "new-key",
+		OldPrivateKey: oldPriv,
+	}); err == nil {
+		t.Fatalf("expected error when NewPublicKey is omitted")
+	}
+	if _, err := c.Search.Keys.Rotate(ctx, client.RotateOptions{
+		OldKeyName:    "old-key",
+		NewKeyName:    "old-key",
+		OldPrivateKey: oldPriv,
+		NewPublicKey:  newPub,
+	}); err == nil {
+		t.Fatalf("expected error when OldKeyName == NewKeyName")
+	}
 	_, err = c.Search.Keys.Rotate(ctx, client.RotateOptions{
 		OldKeyName:    "old-key",
 		NewKeyName:    "nonexistent-key",
 		OldPrivateKey: oldPriv,
+		NewPublicKey:  newPub,
 	})
 	if err == nil {
 		t.Fatalf("expected error for nonexistent new key, got nil")
+	}
+
+	// Verify server substituting a rogue NewPublicKey is rejected cleanly before rotation starts
+	_, roguePub, err := client.GenerateKey()
+	if err != nil {
+		t.Fatalf("generate rogue key: %v", err)
+	}
+	cRogue, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/search/keys/new-key" && r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name":       "new-key",
+				"public_key": base64.StdEncoding.EncodeToString(roguePub),
+				"kem":        "HPKE_KEM_MLKEM768_X25519",
+				"kdf":        "HPKE_KDF_HKDF_SHA256",
+				"aead":       "HPKE_AEAD_CHACHA20_POLY1305",
+			})
+			return
+		}
+		t.Fatalf("Rotate must not start stream when server public key mismatches NewPublicKey")
+	})
+	if _, err := cRogue.Search.Keys.Rotate(ctx, client.RotateOptions{
+		OldKeyName:    "old-key",
+		NewKeyName:    "new-key",
+		OldPrivateKey: oldPriv,
+		NewPublicKey:  newPub,
+	}); err == nil {
+		t.Fatalf("expected Rotate to fail when server returns substituted public key")
 	}
 
 	// Test rotation to a ML-KEM-1024/P-384 key with auto-suite resolution
@@ -1942,6 +2056,9 @@ func TestKeysService_Rotate(t *testing.T) {
 							"key_id":           oldKeyEnvelope.KeyID,
 							"encapsulated_key": oldKeyEnvelope.EncapsulatedKey,
 							"ciphertext":       oldKeyEnvelope.Ciphertext,
+							"kem":              oldKeyEnvelope.KEM,
+							"kdf":              oldKeyEnvelope.KDF,
+							"aead":             oldKeyEnvelope.AEAD,
 						},
 					},
 				},
@@ -1985,6 +2102,7 @@ func TestKeysService_Rotate(t *testing.T) {
 		OldKeyName:    "old-key",
 		NewKeyName:    "mlkem1024-key",
 		OldPrivateKey: oldPriv,
+		NewPublicKey:  mlkem1024Pub,
 	})
 	if err != nil {
 		t.Fatalf("Rotate to ML-KEM-1024 key failed: %v", err)
@@ -1994,7 +2112,7 @@ func TestKeysService_Rotate(t *testing.T) {
 	}
 
 	// Verify the re-encrypted envelope can be decrypted using the new ML-KEM-1024 private key!
-	decryptedSymKey, err := receivedMLKEM1024Envelope.DecryptKey(mlkem1024Priv, "mlkem1024-key")
+	decryptedSymKey, err := client.DecryptKeyEnvelope(&receivedMLKEM1024Envelope, mlkem1024Priv, "mlkem1024-key")
 	if err != nil {
 		t.Fatalf("decrypt re-encrypted ML-KEM-1024 envelope: %v", err)
 	}
@@ -2031,6 +2149,9 @@ func TestKeysService_Rotate(t *testing.T) {
 								"key_id":           oldKeyEnvelope.KeyID,
 								"encapsulated_key": oldKeyEnvelope.EncapsulatedKey,
 								"ciphertext":       oldKeyEnvelope.Ciphertext,
+								"kem":              oldKeyEnvelope.KEM,
+								"kdf":              oldKeyEnvelope.KDF,
+								"aead":             oldKeyEnvelope.AEAD,
 							},
 						},
 					},
@@ -2048,6 +2169,7 @@ func TestKeysService_Rotate(t *testing.T) {
 			OldKeyName:    "  old-key  ",
 			NewKeyName:    " new-key\t",
 			OldPrivateKey: oldPriv,
+			NewPublicKey:  newPub,
 		})
 		if err != nil {
 			t.Fatalf("Rotate with padded key names failed: %v", err)
@@ -2057,7 +2179,7 @@ func TestKeysService_Rotate(t *testing.T) {
 		}
 	})
 
-	t.Run("fails closed when server returns empty batch with done false", func(t *testing.T) {
+	t.Run("fails closed on empty batch or replayed item ID with done false", func(t *testing.T) {
 		cEmpty, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/v1/search/keys/new-key" && r.Method == http.MethodGet {
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -2079,9 +2201,49 @@ func TestKeysService_Rotate(t *testing.T) {
 			OldKeyName:    "old-key",
 			NewKeyName:    "new-key",
 			OldPrivateKey: oldPriv,
+			NewPublicKey:  newPub,
 		})
 		if err == nil {
 			t.Fatal("expected error when server returns done=false with empty entries")
+		}
+
+		cReplay, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/search/keys/new-key" && r.Method == http.MethodGet {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"name":       "new-key",
+					"public_key": base64.StdEncoding.EncodeToString(newPub),
+					"kem":        "HPKE_KEM_MLKEM768_X25519",
+					"kdf":        "HPKE_KDF_HKDF_SHA256",
+					"aead":       "HPKE_AEAD_CHACHA20_POLY1305",
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"session_id": "sess-replay",
+				"entries": []map[string]any{
+					{
+						"id": "item-1",
+						"key_envelope": map[string]any{
+							"key_id":           oldKeyEnvelope.KeyID,
+							"encapsulated_key": oldKeyEnvelope.EncapsulatedKey,
+							"ciphertext":       oldKeyEnvelope.Ciphertext,
+							"kem":              oldKeyEnvelope.KEM,
+							"kdf":              oldKeyEnvelope.KDF,
+							"aead":             oldKeyEnvelope.AEAD,
+						},
+					},
+				},
+				"done": false,
+			})
+		})
+		_, err = cReplay.Search.Keys.Rotate(ctx, client.RotateOptions{
+			OldKeyName:    "old-key",
+			NewKeyName:    "new-key",
+			OldPrivateKey: oldPriv,
+			NewPublicKey:  newPub,
+		})
+		if err == nil {
+			t.Fatal("expected error when server replays identical item ID across batches")
 		}
 	})
 }
@@ -2105,14 +2267,17 @@ func newExampleEncryptedTextServer(pubBytes []byte) *httptest.Server {
 				"key_envelope": {
 					"key_id": "primary-pqc-key",
 					"encapsulated_key": %q,
-					"ciphertext": %q
+					"ciphertext": %q,
+					"kem": %q,
+					"kdf": %q,
+					"aead": %q
 				},
 				"encrypted_text": {
 					"nonce": %q,
 					"ciphertext": %q
 				}
 			}]
-		}`, keyEnvelope.EncapsulatedKey, keyEnvelope.Ciphertext, base64.StdEncoding.EncodeToString(nonce), base64.StdEncoding.EncodeToString(ciphertext))
+		}`, keyEnvelope.EncapsulatedKey, keyEnvelope.Ciphertext, keyEnvelope.KEM.String(), keyEnvelope.KDF.String(), keyEnvelope.AEAD.String(), base64.StdEncoding.EncodeToString(nonce), base64.StdEncoding.EncodeToString(ciphertext))
 	}))
 }
 
@@ -2137,7 +2302,10 @@ func newExampleEncryptedFieldsServer(pubBytes []byte) *httptest.Server {
 				"key_envelope": {
 					"key_id": "primary-pqc-key",
 					"encapsulated_key": %q,
-					"ciphertext": %q
+					"ciphertext": %q,
+					"kem": %q,
+					"kdf": %q,
+					"aead": %q
 				},
 				"encrypted_fields": {
 					"region": {
@@ -2153,17 +2321,20 @@ func newExampleEncryptedFieldsServer(pubBytes []byte) *httptest.Server {
 					"key_envelope": {
 						"key_id": "primary-pqc-key",
 						"encapsulated_key": %q,
-						"ciphertext": %q
+						"ciphertext": %q,
+						"kem": %q,
+						"kdf": %q,
+						"aead": %q
 					}
 				}]
 			}]
 		}`,
-			keyEnvelope.EncapsulatedKey, keyEnvelope.Ciphertext,
+			keyEnvelope.EncapsulatedKey, keyEnvelope.Ciphertext, keyEnvelope.KEM.String(), keyEnvelope.KDF.String(), keyEnvelope.AEAD.String(),
 			base64.StdEncoding.EncodeToString(nonceField),
 			base64.StdEncoding.EncodeToString(cipherField),
 			base64.StdEncoding.EncodeToString(nonceKw),
 			base64.StdEncoding.EncodeToString(cipherKw),
-			keyEnvelope.EncapsulatedKey, keyEnvelope.Ciphertext,
+			keyEnvelope.EncapsulatedKey, keyEnvelope.Ciphertext, keyEnvelope.KEM.String(), keyEnvelope.KDF.String(), keyEnvelope.AEAD.String(),
 		)
 	}))
 }

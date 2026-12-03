@@ -391,14 +391,14 @@ for i, res := range resp.Results {
 	}
 }
 
-// Option B: Explicit HPKE cipher suite / info override (only needed when overriding values from KeyEnvelope)
+// Option B: Explicit HPKE cipher suite and key ID pinning
 kdf := hpke.HKDFSHA256()
 aead := hpke.AES256GCM() // or hpke.ChaCha20Poly1305()
 
 for _, res := range resp.Results {
 	decryptedText, err := res.DecryptText(privKey,
 		sajberpank.WithSuite(kdf, aead),
-		// sajberpank.WithInfo([]byte("custom-info")), // optional context binding
+		// sajberpank.WithExpectedKeyID("my-key"), // optional key ID pinning
 	)
 	if err != nil {
 		log.Printf("failed to decrypt %s: %v", res.ID, err)
@@ -611,6 +611,7 @@ result, err := apiClient.Search.Keys.Rotate(ctx, sajberpank.RotateOptions{
 	OldKeyName:    "old-key",
 	NewKeyName:    "new-key",
 	OldPrivateKey: oldPrivKey,
+	NewPublicKey:  newPubKeyBytes,
 	ProgressCallback: func(updatedCount int) {
 		fmt.Printf("Re-encrypted %d entries...\n", updatedCount)
 	},

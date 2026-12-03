@@ -4,6 +4,7 @@
 package sajberpank
 
 import (
+	"bytes"
 	"context"
 	"crypto/hpke"
 	"encoding/base64"
@@ -14,14 +15,14 @@ import (
 	"time"
 )
 
-var (
-	// DefaultKEM is the default post-quantum hybrid KEM used by the SDK when KEM is unset.
-	DefaultKEM = HPKEKEMMLKEM768X25519
-	// DefaultKDF is the default HPKE KDF used by the SDK when KDF is unset.
-	DefaultKDF = HPKEKDFHKDFSHA256
-	// DefaultAEAD is the default HPKE AEAD used by the SDK when AEAD is unset.
-	DefaultAEAD = HPKEAEADChaCha20Poly1305
-)
+// defaultKEM returns the default post-quantum hybrid KEM used by the SDK when KEM is unset.
+func defaultKEM() HPKEKEM { return HPKEKEM{kemMLKEM768X25519} }
+
+// defaultKDF returns the default HPKE KDF used by the SDK when KDF is unset.
+func defaultKDF() HPKEKDF { return HPKEKDF{kdfHKDFSHA256} }
+
+// defaultAEAD returns the default HPKE AEAD used by the SDK when AEAD is unset.
+func defaultAEAD() HPKEAEAD { return HPKEAEAD{aeadChaCha20Poly1305} }
 
 // KeysService handles registration and retrieval of HPKE public encryption keys.
 type KeysService service
@@ -53,18 +54,18 @@ func (k *Key) PublicKeyBytes() ([]byte, error) {
 type keyResponseBody struct {
 	Name      string    `json:"name"`
 	PublicKey string    `json:"public_key"`
-	KEM       string    `json:"kem"`
-	KDF       string    `json:"kdf"`
-	AEAD      string    `json:"aead"`
+	KEM       HPKEKEM   `json:"kem"`
+	KDF       HPKEKDF   `json:"kdf"`
+	AEAD      HPKEAEAD  `json:"aead"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
 type addKeyRequestBody struct {
-	Name      string `json:"name"`
-	PublicKey string `json:"public_key"`
-	KEM       string `json:"kem,omitempty"`
-	KDF       string `json:"kdf,omitempty"`
-	AEAD      string `json:"aead,omitempty"`
+	Name      string   `json:"name"`
+	PublicKey string   `json:"public_key"`
+	KEM       HPKEKEM  `json:"kem,omitzero"`
+	KDF       HPKEKDF  `json:"kdf,omitzero"`
+	AEAD      HPKEAEAD `json:"aead,omitzero"`
 }
 
 type listKeysResponseBody struct {
@@ -72,41 +73,46 @@ type listKeysResponseBody struct {
 }
 
 func toKey(body keyResponseBody) Key {
-	return Key{
-		Name:      body.Name,
-		PublicKey: body.PublicKey,
-		KEM:       HPKEKEM{v: body.KEM},
-		KDF:       HPKEKDF{v: body.KDF},
-		AEAD:      HPKEAEAD{v: body.AEAD},
-		CreatedAt: body.CreatedAt,
-	}
+	return Key(body)
 }
 
-// Add uploads a new public key.
+// Add uploads a new public key after validating its cipher suite and raw key bytes locally.
 func (s *KeysService) Add(ctx context.Context, o AddKeyOptions) (*Key, error) {
-	if strings.TrimSpace(o.Name) == "" {
+	name := strings.TrimSpace(o.Name)
+	if name == "" {
 		return nil, ErrInvalidKeyName
 	}
 
-	kem := o.KEM
-	if kem.IsZero() {
-		kem = DefaultKEM
+	kemEnum := o.KEM
+	if kemEnum.IsZero() {
+		kemEnum = defaultKEM()
 	}
-	kdf := o.KDF
-	if kdf.IsZero() {
-		kdf = DefaultKDF
+	kdfEnum := o.KDF
+	if kdfEnum.IsZero() {
+		kdfEnum = defaultKDF()
 	}
-	aead := o.AEAD
-	if aead.IsZero() {
-		aead = DefaultAEAD
+	aeadEnum := o.AEAD
+	if aeadEnum.IsZero() {
+		aeadEnum = defaultAEAD()
+	}
+
+	kem, _, _, err := resolveSuite(kemEnum, kdfEnum, aeadEnum)
+	if err != nil {
+		return nil, err
+	}
+	if len(o.PublicKey) == 0 {
+		return nil, fmt.Errorf("public key is required")
+	}
+	if _, err := kem.NewPublicKey(o.PublicKey); err != nil {
+		return nil, fmt.Errorf("invalid public key for %s: %w", kemEnum.String(), err)
 	}
 
 	body := addKeyRequestBody{
-		Name:      o.Name,
+		Name:      name,
 		PublicKey: base64.StdEncoding.EncodeToString(o.PublicKey),
-		KEM:       kem.String(),
-		KDF:       kdf.String(),
-		AEAD:      aead.String(),
+		KEM:       kemEnum,
+		KDF:       kdfEnum,
+		AEAD:      aeadEnum,
 	}
 
 	var respBody keyResponseBody
@@ -165,9 +171,10 @@ type RotateOptions struct {
 	// OldPrivateKey is the recipient private key for OldKeyName, used strictly locally
 	// to decrypt the wrapped symmetric key for each point. It is never transmitted to the server.
 	OldPrivateKey hpke.PrivateKey
-	// OldDecryptOptions specifies optional cipher suite parameters (e.g. WithSuite, WithInfo)
-	// needed to decrypt envelopes wrapped with OldKeyName if it used non-default algorithms.
-	OldDecryptOptions []DecryptOption
+	// NewPublicKey is the caller-held raw public key bytes for NewKeyName.
+	// Rotate verifies that the server-registered key matches this public key and seals
+	// wrapped DEKs directly to NewPublicKey so a compromised server cannot substitute its own key.
+	NewPublicKey []byte
 	// ProgressCallback is an optional hook invoked after each batch with the running total of migrated items.
 	ProgressCallback func(migratedCount int)
 }
@@ -209,9 +216,11 @@ type rotateKeysResponseBody struct {
 //
 // Security & Operation Guarantees:
 //   - Zero-Knowledge Security: OldPrivateKey is executed strictly in memory on the client
-//     machine to decrypt data encryption keys. It is never sent to the server.
-//   - NewPrivateKey Not Needed: Re-encryption only requires the public key of NewKeyName,
-//     which Rotate retrieves automatically from the API.
+//     machine to decrypt data encryption keys. It is never sent to the server, and DEKs are
+//     re-wrapped directly to the caller's verified local NewPublicKey.
+//   - Forward Scope (HNDL): Rotate re-wraps existing DEKs rather than re-encrypting document
+//     payloads. It protects against future compromise of OldPrivateKey, not previously harvested
+//     ciphertexts if OldPrivateKey was already compromised.
 //   - Zero Downtime: Document text, vectors, and metadata fields are untouched.
 //     Only 32-byte key envelopes are re-encrypted in streaming atomic batches.
 //   - Resumable & Idempotent: If interrupted by a network issue, re-running Rotate with the
@@ -225,28 +234,37 @@ func (s *KeysService) Rotate(ctx context.Context, o RotateOptions) (*RotateResul
 	if newKeyName == "" {
 		return nil, ErrInvalidKeyName
 	}
+	if oldKeyName == newKeyName {
+		return nil, fmt.Errorf("new key name %q must differ from old key name", newKeyName)
+	}
 	if o.OldPrivateKey == nil {
 		return nil, fmt.Errorf("old private key is required")
+	}
+	if len(o.NewPublicKey) == 0 {
+		return nil, fmt.Errorf("new public key is required")
 	}
 
 	newKey, err := s.Get(ctx, newKeyName)
 	if err != nil {
 		return nil, fmt.Errorf("get new key %q: %w", newKeyName, err)
 	}
-	newPublicKey, err := newKey.PublicKeyBytes()
+	serverPubBytes, err := newKey.PublicKeyBytes()
 	if err != nil {
-		return nil, fmt.Errorf("decode new public key %q: %w", newKeyName, err)
+		return nil, fmt.Errorf("decode server public key %q: %w", newKeyName, err)
+	}
+	if !bytes.Equal(serverPubBytes, o.NewPublicKey) {
+		return nil, fmt.Errorf("server public key for %q does not match provided NewPublicKey", newKeyName)
 	}
 
 	kem, kdf, aead, err := resolveSuite(newKey.KEM, newKey.KDF, newKey.AEAD)
 	if err != nil {
 		return nil, fmt.Errorf("resolve cipher suite for new key %q: %w", newKeyName, err)
 	}
-	newPub, err := kem.NewPublicKey(newPublicKey)
+	newPub, err := kem.NewPublicKey(o.NewPublicKey)
 	if err != nil {
 		return nil, fmt.Errorf("parse new public key %q: %w", newKeyName, err)
 	}
-	info := DefaultPayloadInfo()
+	info := defaultPayloadInfo()
 
 	// 1. Initial request to start rotation session
 	reqBody := rotateKeysRequestBody{
@@ -259,6 +277,7 @@ func (s *KeysService) Rotate(ctx context.Context, o RotateOptions) (*RotateResul
 	}
 
 	totalUpdated := respBody.UpdatedCount
+	seenIDs := make(map[string]struct{})
 
 	for !respBody.Done {
 		items := respBody.Entries
@@ -267,15 +286,23 @@ func (s *KeysService) Rotate(ctx context.Context, o RotateOptions) (*RotateResul
 		}
 
 		for i, item := range items {
+			if item.ID == "" {
+				return nil, fmt.Errorf("key rotation entry at index %d has empty id", i)
+			}
+			if _, seen := seenIDs[item.ID]; seen {
+				return nil, fmt.Errorf("duplicate or replayed item ID %q in key rotation batch", item.ID)
+			}
+			seenIDs[item.ID] = struct{}{}
+
 			ek := KeyEnvelope{
 				KeyID:           item.KeyEnvelope.KeyID,
 				EncapsulatedKey: item.KeyEnvelope.EncapsulatedKey,
 				Ciphertext:      item.KeyEnvelope.Ciphertext,
-				KEM:             HPKEKEM{v: item.KeyEnvelope.KEM},
-				KDF:             HPKEKDF{v: item.KeyEnvelope.KDF},
-				AEAD:            HPKEAEAD{v: item.KeyEnvelope.AEAD},
+				KEM:             item.KeyEnvelope.KEM,
+				KDF:             item.KeyEnvelope.KDF,
+				AEAD:            item.KeyEnvelope.AEAD,
 			}
-			symKey, err := ek.DecryptKey(o.OldPrivateKey, oldKeyName, o.OldDecryptOptions...)
+			symKey, err := ek.decryptKey(o.OldPrivateKey, oldKeyName)
 			if err != nil {
 				return nil, fmt.Errorf("decrypt symmetric key for item %s: %w", item.ID, err)
 			}
@@ -288,9 +315,9 @@ func (s *KeysService) Rotate(ctx context.Context, o RotateOptions) (*RotateResul
 				KeyID:           newEk.KeyID,
 				EncapsulatedKey: newEk.EncapsulatedKey,
 				Ciphertext:      newEk.Ciphertext,
-				KEM:             newEk.KEM.String(),
-				KDF:             newEk.KDF.String(),
-				AEAD:            newEk.AEAD.String(),
+				KEM:             newEk.KEM,
+				KDF:             newEk.KDF,
+				AEAD:            newEk.AEAD,
 			}
 		}
 

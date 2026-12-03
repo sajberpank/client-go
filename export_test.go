@@ -4,6 +4,7 @@
 package sajberpank
 
 import (
+	"crypto/hpke"
 	"net/http"
 	"time"
 )
@@ -27,10 +28,24 @@ type CircuitBreakerOptions struct {
 // Export internal functions for black-box testing (e.g. package sajberpank_test).
 var (
 	BuildAAD                   = buildAAD
+	DefaultPayloadInfo         = defaultPayloadInfo
+	WithInfo                   = withInfo
 	NewKeyEnvelope             = newKeyEnvelope
 	NewKeyEnvelopeWithSuite    = newKeyEnvelopeWithSuite
 	NewCircuitBreakerTransport = newCircuitBreakerTransport
 )
+
+func DecryptPayload(p *EncryptedPayload, key, aad []byte) ([]byte, error) {
+	return p.decrypt(key, aad)
+}
+
+func DecryptKeyEnvelope(k *KeyEnvelope, priv hpke.PrivateKey, expectedKeyID string, opts ...DecryptOption) ([]byte, error) {
+	return k.decryptKey(priv, expectedKeyID, opts...)
+}
+
+func KeyringDecrypt(k Keyring, ek *KeyEnvelope, opts ...DecryptOption) ([]byte, error) {
+	return k.decrypt(ek, opts...)
+}
 
 func NewCircuitBreakerTransportWithOptions(transport http.RoundTripper, opts CircuitBreakerOptions) *circuitBreakerTransport {
 	return newCircuitBreakerTransportWithOptions(transport, circuitBreakerOptions{
