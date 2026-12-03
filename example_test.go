@@ -5,9 +5,6 @@ package sajberpank_test
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
@@ -26,9 +23,9 @@ func ExampleNew() {
 }
 
 func ExampleNew_customOptions() {
-	stagingURL, _ := url.Parse("https://api-staging.sajberpank.rs")
+	projectXYZAPIURL, _ := url.Parse("https://project-xyz.api.sajberpank.rs")
 	customClient := sajberpank.New("sp_live_b4b8bd21_5bed2652220a8316580462963f3f84b9cfd06da2683da11x", &sajberpank.ClientOptions{
-		BaseURL: stagingURL,
+		BaseURL: projectXYZAPIURL,
 		HTTPClient: &http.Client{
 			Timeout: 10 * time.Second,
 		},
@@ -45,8 +42,8 @@ func ExampleKeysService_Add() {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{
-			"name": "primary-x25519-key",
-			"kem": "HPKE_KEM_DHKEM_X25519_HKDF_SHA256",
+			"name": "primary-pqc-key",
+			"kem": "HPKE_KEM_MLKEM768_X25519",
 			"aead": "HPKE_AEAD_CHACHA20_POLY1305"
 		}`))
 	}))
@@ -55,15 +52,15 @@ func ExampleKeysService_Add() {
 	u, _ := url.Parse(ts.URL)
 	apiClient := sajberpank.New("test-key", &sajberpank.ClientOptions{BaseURL: u})
 
-	// 1. Generate an X25519 key pair locally
-	_, pubKeyBytes, err := sajberpank.GenerateX25519Key()
+	// 1. Generate a post-quantum hybrid ML-KEM-768/X25519 key pair locally
+	_, pubKeyBytes, err := sajberpank.GenerateKey()
 	if err != nil {
 		log.Fatalf("generate key pair: %v", err)
 	}
 
 	// 2. Upload ONLY the public key to Sajberpank
 	key, err := apiClient.Search.Keys.Add(ctx, sajberpank.AddKeyOptions{
-		Name:      "primary-x25519-key",
+		Name:      "primary-pqc-key",
 		PublicKey: pubKeyBytes,
 	})
 	if err != nil {
@@ -72,7 +69,7 @@ func ExampleKeysService_Add() {
 
 	fmt.Printf("Registered public key %q (KEM: %s, AEAD: %s)\n", key.Name, key.KEM, key.AEAD)
 	// Output:
-	// Registered public key "primary-x25519-key" (KEM: HPKE_KEM_DHKEM_X25519_HKDF_SHA256, AEAD: HPKE_AEAD_CHACHA20_POLY1305)
+	// Registered public key "primary-pqc-key" (KEM: HPKE_KEM_MLKEM768_X25519, AEAD: HPKE_AEAD_CHACHA20_POLY1305)
 }
 
 func ExampleDocumentsService_Add() {
@@ -95,7 +92,7 @@ func ExampleDocumentsService_Add() {
 		Namespace:    "legal-corp",
 		Category:     "contracts",
 		ID:           "CTR-2026-001",
-		KeyName:      "primary-x25519-key",
+		KeyName:      "primary-key",
 		Content:      sajberpank.Text("Commercial General Liability coverage covering bodily injury and property damage worldwide."),
 		DocumentTime: &docTimestamp,
 		Fields: map[string]sajberpank.FieldValue{
@@ -113,7 +110,7 @@ func ExampleDocumentsService_Add() {
 		Namespace: "legal-corp",
 		Category:  "filings",
 		ID:        "FIL-2026-902",
-		KeyName:   "primary-x25519-key",
+		KeyName:   "primary-key",
 		Content: sajberpank.Pages{
 			{PageNumber: 1, Text: "Executive Summary: Audit results."},
 			{PageNumber: 2, Text: "Risk Factors: Market volatility."},
@@ -125,7 +122,7 @@ func ExampleDocumentsService_Add() {
 		Namespace: "legal-corp",
 		Category:  "opinions",
 		ID:        "OPN-2026-441",
-		KeyName:   "primary-x25519-key",
+		KeyName:   "primary-key",
 		Content: sajberpank.Sentences{
 			{Text: "Indemnification clause applies.", PageNumber: 14, Reference: "Paragraph 3.2.1"},
 		},
@@ -136,7 +133,7 @@ func ExampleDocumentsService_Add() {
 		Namespace: "legal-corp",
 		Category:  "contracts",
 		ID:        "CTR-2026-001",
-		KeyName:   "primary-x25519-key",
+		KeyName:   "primary-key",
 		Content:   sajberpank.Text("Updated Commercial General Liability coverage terms."),
 		Overwrite: new(true),
 	})
@@ -180,43 +177,12 @@ func ExampleDocumentsService_GetStatus() {
 func ExampleSearchService_Query() {
 	ctx := context.Background()
 
-	privKey, pubBytes, err := sajberpank.GenerateX25519Key()
+	privKey, pubBytes, err := sajberpank.GenerateKey()
 	if err != nil {
 		log.Fatalf("generate key: %v", err)
 	}
 
-	symKey := []byte("12345678901234567890123456789012") // 32 bytes
-	nonce := []byte("123456789012")                      // 12 bytes
-
-	keyEnvelope, _ := sajberpank.NewKeyEnvelope(pubBytes, "primary-x25519-key", symKey)
-
-	block, _ := aes.NewCipher(symKey)
-	gcm, _ := cipher.NewGCM(block)
-	ciphertext := gcm.Seal(nil, nonce, []byte("Decrypted legal clause text."), nil)
-
-	nonceB64 := base64.StdEncoding.EncodeToString(nonce)
-	cipherB64 := base64.StdEncoding.EncodeToString(ciphertext)
-
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{
-			"results": [{
-				"id": "CTR-2026-001",
-				"namespace": "legal-corp",
-				"category": "contracts",
-				"score": 0.9421,
-				"key_envelope": {
-					"key_id": "primary-x25519-key",
-					"encapsulated_key": %q,
-					"ciphertext": %q
-				},
-				"encrypted_text": {
-					"nonce": %q,
-					"ciphertext": %q
-				}
-			}]
-		}`, keyEnvelope.EncapsulatedKey, keyEnvelope.Ciphertext, nonceB64, cipherB64)
-	}))
+	ts := newExampleEncryptedTextServer(pubBytes)
 	defer ts.Close()
 
 	u, _ := url.Parse(ts.URL)
@@ -291,63 +257,12 @@ func ExampleSearchService_Query_similarity() {
 func ExampleSearchService_Query_decryptFields() {
 	ctx := context.Background()
 
-	privKey, pubBytes, err := sajberpank.GenerateX25519Key()
+	privKey, pubBytes, err := sajberpank.GenerateKey()
 	if err != nil {
 		log.Fatalf("generate key: %v", err)
 	}
 
-	symKey := []byte("12345678901234567890123456789012") // 32 bytes
-	nonceField := []byte("123456789012")
-	nonceKw := []byte("123456789013")
-
-	keyEnvelope, _ := sajberpank.NewKeyEnvelope(pubBytes, "primary-x25519-key", symKey)
-
-	block, _ := aes.NewCipher(symKey)
-	gcm, _ := cipher.NewGCM(block)
-
-	cipherField := gcm.Seal(nil, nonceField, []byte("EMEA"), nil)
-	cipherKw := gcm.Seal(nil, nonceKw, []byte("liability"), nil)
-
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{
-			"results": [{
-				"id": "CTR-2026-001",
-				"namespace": "legal-corp",
-				"category": "contracts",
-				"score": 0.95,
-				"key_envelope": {
-					"key_id": "primary-x25519-key",
-					"encapsulated_key": %q,
-					"ciphertext": %q
-				},
-				"encrypted_fields": {
-					"region": {
-						"nonce": %q,
-						"ciphertext": %q
-					}
-				},
-				"encrypted_keywords": [{
-					"payload": {
-						"nonce": %q,
-						"ciphertext": %q
-					},
-					"key_envelope": {
-						"key_id": "primary-x25519-key",
-						"encapsulated_key": %q,
-						"ciphertext": %q
-					}
-				}]
-			}]
-		}`,
-			keyEnvelope.EncapsulatedKey, keyEnvelope.Ciphertext,
-			base64.StdEncoding.EncodeToString(nonceField),
-			base64.StdEncoding.EncodeToString(cipherField),
-			base64.StdEncoding.EncodeToString(nonceKw),
-			base64.StdEncoding.EncodeToString(cipherKw),
-			keyEnvelope.EncapsulatedKey, keyEnvelope.Ciphertext,
-		)
-	}))
+	ts := newExampleEncryptedFieldsServer(pubBytes)
 	defer ts.Close()
 
 	u, _ := url.Parse(ts.URL)
@@ -383,24 +298,38 @@ func ExampleSearchService_Query_decryptFields() {
 }
 
 func ExampleKeyring() {
-	// Generate key pair
-	privKey, pubBytes, _ := sajberpank.GenerateX25519Key()
-	symKey := []byte("12345678901234567890123456789012") // 32 bytes
+	ctx := context.Background()
 
-	keyEnvelope, _ := sajberpank.NewKeyEnvelope(pubBytes, "primary-x25519-key", symKey)
+	// Generate key pair
+	privKey, pubBytes, _ := sajberpank.GenerateKey()
+
+	ts := newExampleEncryptedTextServer(pubBytes)
+	defer ts.Close()
+
+	u, _ := url.Parse(ts.URL)
+	apiClient := sajberpank.New("test-key", &sajberpank.ClientOptions{BaseURL: u})
+
+	resp, err := apiClient.Search.Query(ctx, sajberpank.SearchOptions{
+		Namespace:  "legal-corp",
+		Categories: []string{"contracts"},
+		Query:      "indemnification liability limitations",
+	})
+	if err != nil {
+		log.Fatalf("query failed: %v", err)
+	}
 
 	// Configure private keys indexed by their registered KeyID
 	ring := sajberpank.Keyring{
-		"primary-x25519-key": privKey,
+		"primary-pqc-key": privKey,
 	}
 
-	decryptedKey, err := ring.Decrypt(keyEnvelope)
+	plaintext, err := ring.DecryptText(&resp.Results[0])
 	if err != nil {
 		log.Fatalf("keyring decryption failed: %v", err)
 	}
-	fmt.Printf("Decrypted key length: %d\n", len(decryptedKey))
+	fmt.Println(plaintext)
 	// Output:
-	// Decrypted key length: 32
+	// Decrypted legal clause text.
 }
 
 func ExampleAccountKeysService_CreateWithOptions() {
@@ -458,7 +387,7 @@ func Example_errorHandling() {
 		Namespace: "legal-corp",
 		Category:  "contracts",
 		ID:        "CTR-001",
-		KeyName:   "primary-x25519-key",
+		KeyName:   "primary-key",
 		Content:   sajberpank.Text("Example contract text"),
 	})
 	if err != nil {

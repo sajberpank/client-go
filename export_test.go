@@ -26,6 +26,7 @@ type CircuitBreakerOptions struct {
 
 // Export internal functions for black-box testing (e.g. package sajberpank_test).
 var (
+	BuildAAD                   = buildAAD
 	NewKeyEnvelope             = newKeyEnvelope
 	NewKeyEnvelopeWithSuite    = newKeyEnvelopeWithSuite
 	NewCircuitBreakerTransport = newCircuitBreakerTransport
