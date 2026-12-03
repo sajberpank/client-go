@@ -48,6 +48,9 @@ type Key struct {
 
 // PublicKeyBytes decodes the base64-encoded public key to raw bytes.
 func (k *Key) PublicKeyBytes() ([]byte, error) {
+	if k == nil {
+		return nil, fmt.Errorf("nil key")
+	}
 	return base64.StdEncoding.DecodeString(k.PublicKey)
 }
 
@@ -211,7 +214,7 @@ type rotateKeysResponseBody struct {
 //  2. Register the new public key using Search.Keys.Add with NewKeyName.
 //  3. Add the new private key to your application's Keyring alongside OldPrivateKey
 //     so that live searches during migration can decrypt both old and new items.
-//  4. Call Rotate with OldKeyName, NewKeyName, and OldPrivateKey.
+//  4. Call Rotate with OldKeyName, NewKeyName, OldPrivateKey, and NewPublicKey.
 //  5. Once Rotate completes, safely delete the old key using Search.Keys.Delete.
 //
 // Security & Operation Guarantees:
@@ -239,6 +242,9 @@ func (s *KeysService) Rotate(ctx context.Context, o RotateOptions) (*RotateResul
 	}
 	if o.OldPrivateKey == nil {
 		return nil, fmt.Errorf("old private key is required")
+	}
+	if err := validateKEM(o.OldPrivateKey.KEM()); err != nil {
+		return nil, fmt.Errorf("invalid old private key: %w", err)
 	}
 	if len(o.NewPublicKey) == 0 {
 		return nil, fmt.Errorf("new public key is required")
@@ -274,6 +280,9 @@ func (s *KeysService) Rotate(ctx context.Context, o RotateOptions) (*RotateResul
 	var respBody rotateKeysResponseBody
 	if err := s.client.request(ctx, http.MethodPost, "/v1/search/keys/rotate", reqBody, &respBody); err != nil {
 		return nil, err
+	}
+	if !respBody.Done && respBody.SessionID == "" {
+		return nil, fmt.Errorf("key rotation returned empty session ID before completion")
 	}
 
 	totalUpdated := respBody.UpdatedCount
@@ -328,6 +337,9 @@ func (s *KeysService) Rotate(ctx context.Context, o RotateOptions) (*RotateResul
 		respBody = rotateKeysResponseBody{}
 		if err := s.client.request(ctx, http.MethodPost, "/v1/search/keys/rotate", reqBody, &respBody); err != nil {
 			return nil, err
+		}
+		if !respBody.Done && respBody.SessionID == "" {
+			return nil, fmt.Errorf("key rotation returned empty session ID before completion")
 		}
 
 		totalUpdated = respBody.UpdatedCount

@@ -333,6 +333,9 @@ func toSearchResponse(body searchResponseBody) *SearchResponse {
 }
 
 func (r *SearchResult) decryptSymmetricKey(priv hpke.PrivateKey, opts ...DecryptOption) ([]byte, error) {
+	if r == nil {
+		return nil, fmt.Errorf("nil search result")
+	}
 	if r.KeyEnvelope == nil {
 		return nil, fmt.Errorf("missing key envelope for result %q", r.ID)
 	}
@@ -350,16 +353,10 @@ func (r *SearchResult) docNamespace() string {
 	return r.Namespace
 }
 
-// DecryptText decrypts the EncryptedText payload using the document's KeyEnvelope, recipient private key, and optional HPKE cipher suite parameters.
-func (r *SearchResult) DecryptText(priv hpke.PrivateKey, opts ...DecryptOption) (string, error) {
+func (r *SearchResult) decryptTextWithKey(symKey []byte) (string, error) {
 	if r.EncryptedText == nil {
 		return "", nil
 	}
-	symKey, err := r.decryptSymmetricKey(priv, opts...)
-	if err != nil {
-		return "", err
-	}
-	defer clear(symKey)
 	b, err := r.EncryptedText.decrypt(symKey, buildAAD("text", r.docNamespace(), r.ID))
 	if err != nil {
 		return "", err
@@ -367,16 +364,10 @@ func (r *SearchResult) DecryptText(priv hpke.PrivateKey, opts ...DecryptOption) 
 	return string(b), nil
 }
 
-// DecryptReferences decrypts all EncryptedReferences payloads using the document's KeyEnvelope, recipient private key, and optional HPKE cipher suite parameters.
-func (r *SearchResult) DecryptReferences(priv hpke.PrivateKey, opts ...DecryptOption) ([]string, error) {
+func (r *SearchResult) decryptReferencesWithKey(symKey []byte) ([]string, error) {
 	if len(r.EncryptedReferences) == 0 {
 		return nil, nil
 	}
-	symKey, err := r.decryptSymmetricKey(priv, opts...)
-	if err != nil {
-		return nil, err
-	}
-	defer clear(symKey)
 	refs := make([]string, 0, len(r.EncryptedReferences))
 	for i, encRef := range r.EncryptedReferences {
 		b, err := encRef.decrypt(symKey, buildAAD("ref", r.docNamespace(), r.ID, strconv.Itoa(i)))
@@ -388,32 +379,10 @@ func (r *SearchResult) DecryptReferences(priv hpke.PrivateKey, opts ...DecryptOp
 	return refs, nil
 }
 
-// DecryptKeywords decrypts all EncryptedKeywords payloads using the recipient private key and optional HPKE cipher suite parameters.
-func (r *SearchResult) DecryptKeywords(priv hpke.PrivateKey, opts ...DecryptOption) ([]string, error) {
-	if len(r.EncryptedKeywords) == 0 {
-		return nil, nil
-	}
-	kws := make([]string, 0, len(r.EncryptedKeywords))
-	for i, encKw := range r.EncryptedKeywords {
-		kw, err := encKw.Decrypt(priv, opts...)
-		if err != nil {
-			return nil, fmt.Errorf("decrypt keyword %d: %w", i, err)
-		}
-		kws = append(kws, kw)
-	}
-	return kws, nil
-}
-
-// DecryptFields decrypts all EncryptedFields payloads using the document's KeyEnvelope, recipient private key, and optional HPKE cipher suite parameters.
-func (r *SearchResult) DecryptFields(priv hpke.PrivateKey, opts ...DecryptOption) (map[string]string, error) {
+func (r *SearchResult) decryptFieldsWithKey(symKey []byte) (map[string]string, error) {
 	if len(r.EncryptedFields) == 0 {
 		return nil, nil
 	}
-	symKey, err := r.decryptSymmetricKey(priv, opts...)
-	if err != nil {
-		return nil, err
-	}
-	defer clear(symKey)
 	fields := make(map[string]string, len(r.EncryptedFields))
 	for name, encField := range r.EncryptedFields {
 		b, err := encField.decrypt(symKey, buildAAD("field", r.docNamespace(), r.ID, name))
@@ -425,14 +394,125 @@ func (r *SearchResult) DecryptFields(priv hpke.PrivateKey, opts ...DecryptOption
 	return fields, nil
 }
 
+func (r *SearchResult) decryptDocumentPayloads(priv hpke.PrivateKey, opts ...DecryptOption) (text string, fields map[string]string, refs []string, err error) {
+	if r == nil || (r.EncryptedText == nil && len(r.EncryptedFields) == 0 && len(r.EncryptedReferences) == 0) {
+		return "", nil, nil, nil
+	}
+	symKey, err := r.decryptSymmetricKey(priv, opts...)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	defer clear(symKey)
+
+	text, err = r.decryptTextWithKey(symKey)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	fields, err = r.decryptFieldsWithKey(symKey)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	refs, err = r.decryptReferencesWithKey(symKey)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return text, fields, refs, nil
+}
+
+// DecryptedResult holds all client-side decrypted payloads for a SearchResult.
+type DecryptedResult struct {
+	Text       string
+	Fields     map[string]string
+	References []string
+	Keywords   []string
+}
+
+// DecryptAll decrypts the result's text, fields, references, and keywords using priv,
+// performing at most one HPKE decapsulation for the document payload envelope.
+func (r *SearchResult) DecryptAll(priv hpke.PrivateKey, opts ...DecryptOption) (*DecryptedResult, error) {
+	if r == nil {
+		return nil, nil
+	}
+	text, fields, refs, err := r.decryptDocumentPayloads(priv, opts...)
+	if err != nil {
+		return nil, err
+	}
+	kws, err := r.DecryptKeywords(priv, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &DecryptedResult{
+		Text:       text,
+		Fields:     fields,
+		References: refs,
+		Keywords:   kws,
+	}, nil
+}
+
+// DecryptText decrypts the EncryptedText payload using the document's KeyEnvelope, recipient private key, and optional HPKE cipher suite parameters.
+func (r *SearchResult) DecryptText(priv hpke.PrivateKey, opts ...DecryptOption) (string, error) {
+	if r == nil || r.EncryptedText == nil {
+		return "", nil
+	}
+	symKey, err := r.decryptSymmetricKey(priv, opts...)
+	if err != nil {
+		return "", err
+	}
+	defer clear(symKey)
+	return r.decryptTextWithKey(symKey)
+}
+
+// DecryptReferences decrypts all EncryptedReferences payloads using the document's KeyEnvelope, recipient private key, and optional HPKE cipher suite parameters.
+func (r *SearchResult) DecryptReferences(priv hpke.PrivateKey, opts ...DecryptOption) ([]string, error) {
+	if r == nil || len(r.EncryptedReferences) == 0 {
+		return nil, nil
+	}
+	symKey, err := r.decryptSymmetricKey(priv, opts...)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(symKey)
+	return r.decryptReferencesWithKey(symKey)
+}
+
+// DecryptKeywords decrypts all EncryptedKeywords payloads using the recipient private key and optional HPKE cipher suite parameters.
+func (r *SearchResult) DecryptKeywords(priv hpke.PrivateKey, opts ...DecryptOption) ([]string, error) {
+	if r == nil || len(r.EncryptedKeywords) == 0 {
+		return nil, nil
+	}
+	kws := make([]string, 0, len(r.EncryptedKeywords))
+	for i := range r.EncryptedKeywords {
+		kw, err := r.EncryptedKeywords[i].Decrypt(priv, opts...)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt keyword %d: %w", i, err)
+		}
+		kws = append(kws, kw)
+	}
+	return kws, nil
+}
+
+// DecryptFields decrypts all EncryptedFields payloads using the document's KeyEnvelope, recipient private key, and optional HPKE cipher suite parameters.
+func (r *SearchResult) DecryptFields(priv hpke.PrivateKey, opts ...DecryptOption) (map[string]string, error) {
+	if r == nil || len(r.EncryptedFields) == 0 {
+		return nil, nil
+	}
+	symKey, err := r.decryptSymmetricKey(priv, opts...)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(symKey)
+	return r.decryptFieldsWithKey(symKey)
+}
+
 // Query performs hybrid search on the namespace's documents.
 func (s *SearchService) Query(ctx context.Context, o SearchOptions) (*SearchResponse, error) {
-	if strings.TrimSpace(o.Namespace) == "" {
+	namespace := strings.TrimSpace(o.Namespace)
+	if namespace == "" {
 		return nil, ErrInvalidNamespace
 	}
 
 	req := searchQueryRequestBody{
-		Namespace:            o.Namespace,
+		Namespace:            namespace,
 		Categories:           o.Categories,
 		Query:                o.Query,
 		Similarity:           toSimilarityOptionsBody(o.Similarity),

@@ -2453,3 +2453,282 @@ func TestBadRequestErrorHelpers(t *testing.T) {
 		}
 	})
 }
+
+func TestHardeningRegressions(t *testing.T) {
+	t.Run("WithExpectedKeyID empty string fails closed", func(t *testing.T) {
+		priv, pubBytes, err := client.GenerateKey()
+		if err != nil {
+			t.Fatalf("generate key: %v", err)
+		}
+		symKey := make([]byte, 32)
+		if _, err := rand.Read(symKey); err != nil {
+			t.Fatalf("rand: %v", err)
+		}
+		env, err := client.NewKeyEnvelope(pubBytes, "key-1", symKey)
+		if err != nil {
+			t.Fatalf("new envelope: %v", err)
+		}
+		seal := func(aad []byte, pt string) client.EncryptedPayload {
+			block, _ := aes.NewCipher(symKey)
+			gcm, _ := cipher.NewGCM(block)
+			nonce := make([]byte, gcm.NonceSize())
+			_, _ = rand.Read(nonce)
+			ct := gcm.Seal(nil, nonce, []byte(pt), aad)
+			return client.EncryptedPayload{
+				Nonce:      base64.StdEncoding.EncodeToString(nonce),
+				Ciphertext: base64.StdEncoding.EncodeToString(ct),
+			}
+		}
+		textPayload := seal(client.BuildAAD("text", "", "DOC-1"), "hello")
+		kwPayload := seal(client.BuildAAD("keyword"), "secret")
+		res := client.SearchResult{
+			ID:            "DOC-1",
+			KeyEnvelope:   env,
+			EncryptedText: &textPayload,
+			EncryptedKeywords: []client.EncryptedKeyword{
+				{Payload: kwPayload, KeyEnvelope: *env},
+			},
+		}
+
+		if _, err := res.DecryptText(priv, client.WithExpectedKeyID("")); err == nil {
+			t.Fatal("expected DecryptText with empty WithExpectedKeyID to fail closed")
+		}
+		if _, err := res.EncryptedKeywords[0].Decrypt(priv, client.WithExpectedKeyID("")); err == nil {
+			t.Fatal("expected EncryptedKeyword.Decrypt with empty WithExpectedKeyID to fail closed")
+		}
+	})
+
+	t.Run("BaseURL prefix preserved without trailing slash and caller URL copy isolated", func(t *testing.T) {
+		var gotPath string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{}})
+		}))
+		defer ts.Close()
+
+		u, _ := url.Parse(ts.URL + "/sajberpank")
+		c := client.New(testAPIKey, &client.ClientOptions{BaseURL: u})
+		u.Path = "/mutated" // Must not affect client
+
+		if _, err := c.Search.Keys.List(context.Background()); err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if gotPath != "/sajberpank/v1/search/keys" {
+			t.Fatalf("request path = %q, want %q", gotPath, "/sajberpank/v1/search/keys")
+		}
+	})
+
+	t.Run("Markdown.UnmarshalJSON resets prior fields on string input", func(t *testing.T) {
+		m := client.Markdown{
+			Content:                "old",
+			WithHeadingBreadcrumbs: true,
+			WithFrontmatterFields:  true,
+			HeadingWeight:          0.75,
+		}
+		if err := json.Unmarshal([]byte(`"fresh markdown"`), &m); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if m != (client.Markdown{Content: "fresh markdown"}) {
+			t.Fatalf("got %+v, expected only Content set", m)
+		}
+	})
+
+	t.Run("nil receivers return safely across SearchResult, Keyring, and Key", func(t *testing.T) {
+		priv, _, err := client.GenerateKey()
+		if err != nil {
+			t.Fatalf("generate key: %v", err)
+		}
+		var nilRes *client.SearchResult
+		if got, err := nilRes.DecryptText(priv); err != nil || got != "" {
+			t.Fatalf("nil DecryptText = (%q, %v)", got, err)
+		}
+		if got, err := nilRes.DecryptFields(priv); err != nil || got != nil {
+			t.Fatalf("nil DecryptFields = (%v, %v)", got, err)
+		}
+		if got, err := nilRes.DecryptReferences(priv); err != nil || got != nil {
+			t.Fatalf("nil DecryptReferences = (%v, %v)", got, err)
+		}
+		if got, err := nilRes.DecryptKeywords(priv); err != nil || got != nil {
+			t.Fatalf("nil DecryptKeywords = (%v, %v)", got, err)
+		}
+		if got, err := nilRes.DecryptAll(priv); err != nil || got != nil {
+			t.Fatalf("nil SearchResult.DecryptAll = (%v, %v)", got, err)
+		}
+		ring := client.Keyring{"k": priv}
+		if got, err := ring.DecryptAll(nil); err != nil || got != nil {
+			t.Fatalf("nil Keyring.DecryptAll = (%v, %v)", got, err)
+		}
+		var nilKey *client.Key
+		if _, err := nilKey.PublicKeyBytes(); err == nil {
+			t.Fatal("expected nil Key.PublicKeyBytes to return error")
+		}
+	})
+
+	t.Run("SearchResult.DecryptAll and Keyring.DecryptAll decrypt all payloads", func(t *testing.T) {
+		priv1, pub1, err := client.GenerateKey()
+		if err != nil {
+			t.Fatalf("generate key 1: %v", err)
+		}
+		priv2, pub2, err := client.GenerateMLKEM1024P384Key()
+		if err != nil {
+			t.Fatalf("generate key 2: %v", err)
+		}
+		docKey := make([]byte, 32)
+		kwKey := make([]byte, 32)
+		_, _ = rand.Read(docKey)
+		_, _ = rand.Read(kwKey)
+
+		docEnv, _ := client.NewKeyEnvelope(pub1, "key-1", docKey)
+		kwEnv, _ := client.NewKeyEnvelopeWithSuite(pub2, "key-2", kwKey, hpke.MLKEM1024P384(), hpke.HKDFSHA384(), hpke.AES256GCM(), client.DefaultPayloadInfo())
+
+		sealWith := func(key, aad []byte, pt string) client.EncryptedPayload {
+			block, _ := aes.NewCipher(key)
+			gcm, _ := cipher.NewGCM(block)
+			nonce := make([]byte, gcm.NonceSize())
+			_, _ = rand.Read(nonce)
+			ct := gcm.Seal(nil, nonce, []byte(pt), aad)
+			return client.EncryptedPayload{
+				Nonce:      base64.StdEncoding.EncodeToString(nonce),
+				Ciphertext: base64.StdEncoding.EncodeToString(ct),
+			}
+		}
+
+		textP := sealWith(docKey, client.BuildAAD("text", "ns:cat", "doc-1"), "body text")
+		fieldP := sealWith(docKey, client.BuildAAD("field", "ns:cat", "doc-1", "author"), "alice")
+		refP := sealWith(docKey, client.BuildAAD("ref", "ns:cat", "doc-1", "0"), "Section 1")
+		kwP := sealWith(kwKey, client.BuildAAD("keyword"), "alpha")
+
+		res := &client.SearchResult{
+			ID:                  "doc-1",
+			Namespace:           "ns",
+			Category:            "cat",
+			KeyEnvelope:         docEnv,
+			EncryptedText:       &textP,
+			EncryptedFields:     map[string]client.EncryptedPayload{"author": fieldP},
+			EncryptedReferences: []client.EncryptedPayload{refP},
+			EncryptedKeywords: []client.EncryptedKeyword{
+				{Payload: kwP, KeyEnvelope: *kwEnv},
+			},
+		}
+
+		ring := client.Keyring{"key-1": priv1, "key-2": priv2}
+		all, err := ring.DecryptAll(res)
+		if err != nil {
+			t.Fatalf("Keyring.DecryptAll: %v", err)
+		}
+		if all.Text != "body text" || all.Fields["author"] != "alice" ||
+			len(all.References) != 1 || all.References[0] != "Section 1" ||
+			len(all.Keywords) != 1 || all.Keywords[0] != "alpha" {
+			t.Fatalf("unexpected DecryptAll result: %+v", all)
+		}
+
+		// Single-key SearchResult.DecryptAll when all envelopes use key-1
+		kw1Env, _ := client.NewKeyEnvelope(pub1, "key-1", kwKey)
+		resSingle := *res
+		resSingle.EncryptedKeywords = []client.EncryptedKeyword{{Payload: kwP, KeyEnvelope: *kw1Env}}
+		allSingle, err := resSingle.DecryptAll(priv1, client.WithExpectedKeyID("key-1"))
+		if err != nil {
+			t.Fatalf("SearchResult.DecryptAll: %v", err)
+		}
+		if allSingle.Text != "body text" || len(allSingle.Keywords) != 1 || allSingle.Keywords[0] != "alpha" {
+			t.Fatalf("unexpected single-key DecryptAll result: %+v", allSingle)
+		}
+	})
+
+	t.Run("Documents.Add and Search.Query trim whitespace from identifiers", func(t *testing.T) {
+		var addReq, searchReq map[string]any
+		c, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v1/search/documents":
+				_ = json.NewDecoder(r.Body).Decode(&addReq)
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": "doc-1", "namespace": "ns-1", "added": true})
+			case "/v1/search/query":
+				_ = json.NewDecoder(r.Body).Decode(&searchReq)
+				_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+			}
+		})
+
+		if _, err := c.Search.Documents.Add(context.Background(), client.DocumentOptions[client.Text]{
+			Namespace: "  ns-1 ",
+			Category:  " cat-1 ",
+			ID:        " doc-1 ",
+			KeyName:   " key-1 ",
+			Content:   client.Text("hello"),
+		}); err != nil {
+			t.Fatalf("Add: %v", err)
+		}
+		if addReq["namespace"] != "ns-1" || addReq["category"] != "cat-1" || addReq["id"] != "doc-1" || addReq["key_name"] != "key-1" {
+			t.Fatalf("expected trimmed Add fields, got %v", addReq)
+		}
+
+		if _, err := c.Search.Query(context.Background(), client.SearchOptions{
+			Namespace:  " ns-1 ",
+			Categories: []string{"cat-1"},
+			Query:      "hello",
+		}); err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		if searchReq["namespace"] != "ns-1" {
+			t.Fatalf("expected trimmed Search namespace, got %v", searchReq["namespace"])
+		}
+	})
+
+	t.Run("Keys.Rotate rejects invalid OldPrivateKey KEM upfront and empty SessionID", func(t *testing.T) {
+		x25519Raw, err := ecdh.X25519().GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("ecdh: %v", err)
+		}
+		classicalPriv, err := hpke.DHKEM(ecdh.X25519()).NewPrivateKey(x25519Raw.Bytes())
+		if err != nil {
+			t.Fatalf("NewPrivateKey: %v", err)
+		}
+
+		serverCalled := false
+		c, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			serverCalled = true
+			w.WriteHeader(http.StatusInternalServerError)
+		})
+		if _, err := c.Search.Keys.Rotate(context.Background(), client.RotateOptions{
+			OldKeyName:    "old",
+			NewKeyName:    "new",
+			OldPrivateKey: classicalPriv,
+			NewPublicKey:  []byte{1, 2, 3},
+		}); err == nil {
+			t.Fatal("expected Rotate to reject classical OldPrivateKey KEM upfront")
+		}
+		if serverCalled {
+			t.Fatal("expected invalid OldPrivateKey KEM check to run before network call")
+		}
+
+		oldPriv, _, _ := client.GenerateKey()
+		_, newPub, _ := client.GenerateKey()
+		c2, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasPrefix(r.URL.Path, "/v1/search/keys/new") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"name":       "new",
+					"public_key": base64.StdEncoding.EncodeToString(newPub),
+					"kem":        "HPKE_KEM_MLKEM768_X25519",
+					"kdf":        "HPKE_KDF_HKDF_SHA256",
+					"aead":       "HPKE_AEAD_CHACHA20_POLY1305",
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"done":       false,
+				"session_id": "",
+				"entries":    []any{map[string]any{"id": "1"}},
+			})
+		})
+		if _, err := c2.Search.Keys.Rotate(context.Background(), client.RotateOptions{
+			OldKeyName:    "old",
+			NewKeyName:    "new",
+			OldPrivateKey: oldPriv,
+			NewPublicKey:  newPub,
+		}); err == nil {
+			t.Fatal("expected Rotate to fail closed on empty SessionID when done is false")
+		}
+	})
+}

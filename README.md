@@ -46,11 +46,11 @@ Sajberpank delivers hybrid semantic and keyword search with **Zero-Knowledge Bli
 ## Features
 
 - **Zero-Knowledge Security**: End-to-end envelope encryption combining AES-256-GCM data encryption with Go 1.27+ standard library `crypto/hpke` post-quantum hybrid key encapsulation (`MLKEM768_X25519` and CNSA 2.0 `MLKEM1024_P384`).
-- **Type-Safe Ingestion Variants**: Go 1.27 constrained type union and generic options for document content (`sajberpank.Text`, `sajberpank.Pages`, `sajberpank.Sentences`, and `sajberpank.Sections`).
+- **Type-Safe Ingestion Variants**: Go 1.27 constrained type union and generic options for document content (`sajberpank.Text`, `sajberpank.Markdown`, `sajberpank.Pages`, `sajberpank.Sentences`, and `sajberpank.Sections`).
 - **Hybrid Retrieval**: Combines dense semantic vector similarity with sparse BM25 keyword search and temporal score decay.
 - **Similarity & Negative Recommendations**: Recommend similar documents with positive and negative reference examples.
 - **Zero External Dependencies**: Implemented strictly using the Go standard library for maximum security, performance, and minimal footprint.
-- **Developer-Friendly Ergonomics**: Direct decryption helpers (`res.DecryptText()`, `res.DecryptKeywords()`, `sajberpank.Keyring`, `client.Search.Keys.Rotate()`) and rich error diagnostics (`sajberpank.BadRequestError`).
+- **Developer-Friendly Ergonomics**: Direct decryption helpers (`res.DecryptAll()`, `res.DecryptText()`, `res.DecryptKeywords()`, `sajberpank.Keyring`, `client.Search.Keys.Rotate()`) and rich error diagnostics (`sajberpank.BadRequestError`).
 
 ---
 
@@ -175,7 +175,7 @@ key, err := apiClient.Search.Keys.Add(ctx, sajberpank.AddKeyOptions{
 })
 ```
 
-During search and key rotation, decryption automatically selects the `KDF` and `AEAD` parameters returned in `KeyEnvelope`—no extra options are needed on `DecryptText`, `DecryptFields`, `DecryptReferences`, `DecryptKeywords`, or `Keyring.DecryptText`/`Keyring.DecryptKeywords`.
+During search and key rotation, decryption automatically selects the `KDF` and `AEAD` parameters returned in `KeyEnvelope`—no extra options are needed on `DecryptAll`, `DecryptText`, `DecryptFields`, `DecryptReferences`, `DecryptKeywords`, or `Keyring.DecryptAll`/`Keyring.DecryptText`/`Keyring.DecryptKeywords`.
 
 #### Available Key Generators & Suite Constants
 
@@ -190,7 +190,7 @@ During search and key rotation, decryption automatically selects the `KDF` and `
 
 ### 2. Ingesting Documents (Type-Safe Content)
 
-The client enforces compile-time type constraints via generic `sajberpank.DocumentOptions[C sajberpank.Content]` and the `sajberpank.Content` type union (`Text | Pages | Sentences | Sections`):
+The client enforces compile-time type constraints via generic `sajberpank.DocumentOptions[C sajberpank.Content]` and the `sajberpank.Content` type union (`Text | Markdown | Pages | Sentences | Sections`):
 
 #### A. Plain Text (`sajberpank.Text`)
 
@@ -356,37 +356,23 @@ if err != nil {
 	log.Fatalf("search query failed: %v", err)
 }
 
-// Option A: Direct string decryption with standard default cipher suite
-for i, res := range resp.Results {
-	decryptedText, err := res.DecryptText(privKey)
+// Option A: Single-call decryption of text, fields, references, and keywords
+// (decapsulates the result's KeyEnvelope once instead of repeating HPKE per field).
+// Individual helpers (DecryptText, DecryptFields, DecryptReferences, DecryptKeywords)
+// are also available when only a single payload is needed.
+for i := range resp.Results {
+	res := &resp.Results[i]
+	decrypted, err := res.DecryptAll(privKey)
 	if err != nil {
 		log.Printf("failed to decrypt result %d: %v", i, err)
 		continue
 	}
 
 	fmt.Printf("[%d] ID: %s (Score: %.4f, Pages: %v)\n", i+1, res.ID, res.Score, res.Pages)
-	fmt.Printf("    Content: %s\n", decryptedText)
-
-	// Decrypt result-level matched keywords
-	keywords, err := res.DecryptKeywords(privKey)
-	if err != nil {
-		log.Printf("failed to decrypt keywords: %v", err)
-	}
-	fmt.Printf("    Matched keywords: %v\n", keywords)
-
-	// Decrypt document references
-	references, err := res.DecryptReferences(privKey)
-	if err != nil {
-		log.Printf("failed to decrypt references: %v", err)
-	}
-	fmt.Printf("    Matched references: %v\n", references)
-
-	// Decrypt custom encrypted fields
-	fields, err := res.DecryptFields(privKey)
-	if err != nil {
-		log.Printf("failed to decrypt fields: %v", err)
-	}
-	for fieldName, fieldVal := range fields {
+	fmt.Printf("    Content: %s\n", decrypted.Text)
+	fmt.Printf("    Matched keywords: %v\n", decrypted.Keywords)
+	fmt.Printf("    Matched references: %v\n", decrypted.References)
+	for fieldName, fieldVal := range decrypted.Fields {
 		fmt.Printf("    Field %s = %s\n", fieldName, fieldVal)
 	}
 }
@@ -542,23 +528,18 @@ ring := sajberpank.Keyring{
 	"backup-key":  privKey2,
 }
 
-for _, res := range resp.Results {
-	if res.EncryptedText == nil {
-		continue
-	}
-	plaintext, err := ring.DecryptText(&res)
+for i := range resp.Results {
+	res := &resp.Results[i]
+	// DecryptAll decapsulates the document KeyEnvelope once and resolves each keyword envelope's
+	// KeyID independently from the keyring (useful mid-rotation when keys span old and new keys).
+	// Use ring.DecryptText / ring.DecryptFields / ring.DecryptReferences / ring.DecryptKeywords
+	// if you only need a subset of fields.
+	decrypted, err := ring.DecryptAll(res)
 	if err != nil {
-		log.Printf("failed to decrypt payload for %s: %v", res.ID, err)
+		log.Printf("failed to decrypt result %s: %v", res.ID, err)
 		continue
 	}
-	// If chunk and keywords span old and new keys mid-rotation, ring.DecryptKeywords(&res)
-	// resolves each keyword envelope's KeyID independently from the keyring.
-	kws, err := ring.DecryptKeywords(&res)
-	if err != nil {
-		log.Printf("failed to decrypt keywords for %s: %v", res.ID, err)
-		continue
-	}
-	fmt.Printf("[%s] %s (keywords: %v)\n", res.ID, plaintext, kws)
+	fmt.Printf("[%s] %s (keywords: %v)\n", res.ID, decrypted.Text, decrypted.Keywords)
 }
 ```
 
@@ -571,7 +552,7 @@ When rotating or retiring encryption keys, `client.Search.Keys.Rotate` migrates 
 #### How It Works
 1. The server streams batches of document and keyword key envelopes to the client.
 2. The client unwraps each point's 32-byte symmetric key locally in memory using `OldPrivateKey`.
-3. The client re-encrypts the symmetric key using the public key of `NewKeyName` (automatically fetched and resolved from the Sajberpank API).
+3. The client verifies the server-registered `NewKeyName` public key matches the caller's local `NewPublicKey` and re-encrypts the symmetric key directly to `NewPublicKey`.
 4. The client submits updated key envelopes back to the server in atomic batches.
 
 > [!NOTE]

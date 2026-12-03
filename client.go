@@ -75,8 +75,14 @@ func New(apiKey string, o *ClientOptions) *Client {
 		httpClient.Transport = newCircuitBreakerTransport(transport)
 	}
 
-	baseURL := o.BaseURL
-	if baseURL == nil {
+	var baseURL *url.URL
+	if o.BaseURL != nil {
+		u := *o.BaseURL
+		if u.Path != "" && !strings.HasSuffix(u.Path, "/") {
+			u.Path += "/"
+		}
+		baseURL = &u
+	} else {
 		var err error
 		baseURL, err = url.Parse(defaultBaseURL)
 		if err != nil {
@@ -98,8 +104,7 @@ func New(apiKey string, o *ClientOptions) *Client {
 	c.common.client = c
 
 	c.Account = &AccountService{
-		client: c,
-		Keys:   (*AccountKeysService)(&c.common),
+		Keys: (*AccountKeysService)(&c.common),
 	}
 
 	c.Search = &SearchService{

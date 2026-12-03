@@ -202,12 +202,13 @@ func (p *EncryptedPayload) decrypt(key []byte, aad []byte) ([]byte, error) {
 }
 
 type decryptConfig struct {
-	kdf           hpke.KDF
-	aead          hpke.AEAD
-	hasKDF        bool
-	hasAEAD       bool
-	info          []byte
-	expectedKeyID string
+	kdf              hpke.KDF
+	aead             hpke.AEAD
+	hasKDF           bool
+	hasAEAD          bool
+	info             []byte
+	expectedKeyID    string
+	hasExpectedKeyID bool
 }
 
 func applyDecryptOptions(k *KeyEnvelope, opts []DecryptOption) (decryptConfig, error) {
@@ -288,9 +289,11 @@ func withInfo(info []byte) DecryptOption {
 }
 
 // WithExpectedKeyID pins the expected recipient KeyEnvelope.KeyID during decryption.
+// Passing an empty string fails closed rather than disabling key-ID pinning.
 func WithExpectedKeyID(id string) DecryptOption {
 	return decryptOptionFunc(func(c *decryptConfig) {
 		c.expectedKeyID = id
+		c.hasExpectedKeyID = true
 	})
 }
 
@@ -338,8 +341,13 @@ func (k *KeyEnvelope) decryptKey(priv hpke.PrivateKey, expectedKeyID string, opt
 	if err != nil {
 		return nil, err
 	}
-	if cfg.expectedKeyID != "" && k.KeyID != cfg.expectedKeyID {
-		return nil, fmt.Errorf("key ID mismatch: envelope=%q pinned=%q", k.KeyID, cfg.expectedKeyID)
+	if cfg.hasExpectedKeyID {
+		if cfg.expectedKeyID == "" {
+			return nil, fmt.Errorf("pinned expected key ID must not be empty")
+		}
+		if k.KeyID != cfg.expectedKeyID {
+			return nil, fmt.Errorf("key ID mismatch: envelope=%q pinned=%q", k.KeyID, cfg.expectedKeyID)
+		}
 	}
 	if len(cfg.info) == 0 {
 		return nil, fmt.Errorf("HPKE info must not be empty")
@@ -459,9 +467,9 @@ func kemName(kem hpke.KEM) HPKEKEM {
 	}
 	switch kem.ID() {
 	case hpke.MLKEM768X25519().ID():
-		return HPKEKEMMLKEM768X25519
+		return HPKEKEM{kemMLKEM768X25519}
 	case hpke.MLKEM1024P384().ID():
-		return HPKEKEMMLKEM1024P384
+		return HPKEKEM{kemMLKEM1024P384}
 	default:
 		return HPKEKEM{}
 	}
@@ -473,11 +481,11 @@ func kdfName(kdf hpke.KDF) HPKEKDF {
 	}
 	switch kdf.ID() {
 	case hpke.HKDFSHA256().ID():
-		return HPKEKDFHKDFSHA256
+		return HPKEKDF{kdfHKDFSHA256}
 	case hpke.HKDFSHA384().ID():
-		return HPKEKDFHKDFSHA384
+		return HPKEKDF{kdfHKDFSHA384}
 	case hpke.HKDFSHA512().ID():
-		return HPKEKDFHKDFSHA512
+		return HPKEKDF{kdfHKDFSHA512}
 	default:
 		return HPKEKDF{}
 	}
@@ -489,9 +497,9 @@ func aeadName(aead hpke.AEAD) HPKEAEAD {
 	}
 	switch aead.ID() {
 	case hpke.ChaCha20Poly1305().ID():
-		return HPKEAEADChaCha20Poly1305
+		return HPKEAEAD{aeadChaCha20Poly1305}
 	case hpke.AES256GCM().ID():
-		return HPKEAEADAES256GCM
+		return HPKEAEAD{aeadAES256GCM}
 	default:
 		return HPKEAEAD{}
 	}
@@ -616,6 +624,31 @@ func (k Keyring) DecryptKeywords(r *SearchResult, opts ...DecryptOption) ([]stri
 		kws = append(kws, kw)
 	}
 	return kws, nil
+}
+
+// DecryptAll decrypts the document's text, fields, references, and keywords in r using the matching key IDs
+// from the keyring, performing at most one HPKE decapsulation for the document payload envelope.
+func (k Keyring) DecryptAll(r *SearchResult, opts ...DecryptOption) (*DecryptedResult, error) {
+	if r == nil {
+		return nil, nil
+	}
+	var out DecryptedResult
+	if r.EncryptedText != nil || len(r.EncryptedFields) > 0 || len(r.EncryptedReferences) > 0 {
+		priv, err := k.keyFor(r.KeyEnvelope)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt symmetric key for result %q: %w", r.ID, err)
+		}
+		out.Text, out.Fields, out.References, err = r.decryptDocumentPayloads(priv, opts...)
+		if err != nil {
+			return nil, err
+		}
+	}
+	kws, err := k.DecryptKeywords(r, opts...)
+	if err != nil {
+		return nil, err
+	}
+	out.Keywords = kws
+	return &out, nil
 }
 
 // GenerateKey generates a post-quantum hybrid ML-KEM-768/X25519 private key and its raw public key bytes.

@@ -28,8 +28,7 @@ const (
 
 // AccountService handles operations for account management.
 type AccountService struct {
-	client *Client
-	Keys   *AccountKeysService
+	Keys *AccountKeysService
 }
 
 // AccountKeysService handles management of API keys for the authenticated account.
