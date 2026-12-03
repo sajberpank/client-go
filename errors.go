@@ -233,7 +233,9 @@ var (
 	ErrInvalidDocumentID      = errors.New("invalid document id")
 	ErrMissingDocumentContent = errors.New("missing document content")
 	ErrInvalidDocumentContent = errors.New("invalid document content")
-	ErrServiceUnavailable     = errors.New("service unavailable")
+	// ErrServiceUnavailable is returned by the client-side circuit breaker when fast-failing
+	// requests in the open or throttled half-open state. HTTP 503 responses return *APIError.
+	ErrServiceUnavailable = errors.New("service unavailable")
 )
 
 type fieldErrorBody struct {

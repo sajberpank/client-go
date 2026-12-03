@@ -437,3 +437,182 @@ func TestClient_HTTPClientTransportWrapping(t *testing.T) {
 		}
 	})
 }
+
+func TestCircuitBreakerTransport_OnStateChangeDoesNotDeadlock(t *testing.T) {
+	var fail atomic.Bool
+	fail.Store(true)
+
+	base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if fail.Load() {
+			return &http.Response{StatusCode: http.StatusInternalServerError, Body: http.NoBody}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})
+
+	var observed []client.CircuitBreakerState
+	var cbt http.RoundTripper
+	cbt = client.NewCircuitBreakerTransportWithOptions(base, client.CircuitBreakerOptions{
+		Threshold:           1,
+		ResetTimeout:        20 * time.Millisecond,
+		HalfOpenMaxRequests: 1,
+		OnStateChange: func(from, to client.CircuitBreakerState) {
+			// Must not deadlock when inspecting breaker state/failures from callback.
+			_ = client.CircuitBreakerTransportState(cbt)
+			_ = client.CircuitBreakerTransportFailures(cbt)
+			observed = append(observed, to)
+		},
+	})
+
+	req, _ := http.NewRequest(http.MethodGet, "http://example.com/v1/test", nil)
+	if _, err := cbt.RoundTrip(req); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	fail.Store(false)
+	if _, err := cbt.RoundTrip(req); err != nil {
+		t.Fatalf("unexpected probe error: %v", err)
+	}
+
+	if len(observed) != 3 ||
+		observed[0] != client.CircuitBreakerOpen ||
+		observed[1] != client.CircuitBreakerHalfOpen ||
+		observed[2] != client.CircuitBreakerClosed {
+		t.Fatalf("unexpected observed state transitions: %v", observed)
+	}
+}
+
+func TestCircuitBreakerTransport_ContextCanceledNeutral(t *testing.T) {
+	mode := "fail"
+	base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch mode {
+		case "cancel":
+			return nil, context.Canceled
+		case "ok":
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		default:
+			return &http.Response{StatusCode: http.StatusInternalServerError, Body: http.NoBody}, nil
+		}
+	})
+
+	cbt := client.NewCircuitBreakerTransportWithOptions(base, client.CircuitBreakerOptions{
+		Threshold:           2,
+		ResetTimeout:        20 * time.Millisecond,
+		HalfOpenMaxRequests: 1,
+	})
+
+	req, _ := http.NewRequest(http.MethodGet, "http://example.com/v1/test", nil)
+
+	// 1 failure -> failures = 1
+	_, _ = cbt.RoundTrip(req)
+	if got := client.CircuitBreakerTransportFailures(cbt); got != 1 {
+		t.Fatalf("failures = %d, want 1", got)
+	}
+
+	// Canceled request must NOT reset failures in closed state.
+	mode = "cancel"
+	_, _ = cbt.RoundTrip(req)
+	if got := client.CircuitBreakerTransportFailures(cbt); got != 1 {
+		t.Fatalf("failures after cancel = %d, want 1", got)
+	}
+
+	// Second real failure opens the circuit.
+	mode = "fail"
+	_, _ = cbt.RoundTrip(req)
+	if got := client.CircuitBreakerTransportState(cbt); got != client.CircuitBreakerOpen {
+		t.Fatalf("state = %s, want open", got)
+	}
+
+	// Wait for half-open; canceled probe must leave state half-open and release probe slot.
+	time.Sleep(30 * time.Millisecond)
+	mode = "cancel"
+	_, _ = cbt.RoundTrip(req)
+	if got := client.CircuitBreakerTransportState(cbt); got != client.CircuitBreakerHalfOpen {
+		t.Fatalf("state after canceled probe = %s, want half-open", got)
+	}
+
+	// Real succeeding probe closes the circuit.
+	mode = "ok"
+	if _, err := cbt.RoundTrip(req); err != nil {
+		t.Fatalf("probe failed: %v", err)
+	}
+	if got := client.CircuitBreakerTransportState(cbt); got != client.CircuitBreakerClosed {
+		t.Fatalf("state after succeeding probe = %s, want closed", got)
+	}
+}
+
+func TestCircuitBreakerTransport_StaleEpochIgnored(t *testing.T) {
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	var callNum atomic.Int32
+
+	base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		n := callNum.Add(1)
+		if n == 1 {
+			close(slowStarted)
+			<-releaseSlow
+			return &http.Response{StatusCode: http.StatusInternalServerError, Body: http.NoBody}, nil
+		}
+		return &http.Response{StatusCode: http.StatusInternalServerError, Body: http.NoBody}, nil
+	})
+
+	cbt := client.NewCircuitBreakerTransportWithOptions(base, client.CircuitBreakerOptions{
+		Threshold:           1,
+		ResetTimeout:        20 * time.Millisecond,
+		HalfOpenMaxRequests: 1,
+	})
+
+	req, _ := http.NewRequest(http.MethodGet, "http://example.com/v1/test", nil)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, _ = cbt.RoundTrip(req)
+	})
+
+	<-slowStarted
+	// Second request opens the circuit immediately (advancing epoch).
+	_, _ = cbt.RoundTrip(req)
+	if got := client.CircuitBreakerTransportState(cbt); got != client.CircuitBreakerOpen {
+		t.Fatalf("state = %s, want open", got)
+	}
+
+	// Transition to half-open via reset timeout.
+	time.Sleep(30 * time.Millisecond)
+	if got := client.CircuitBreakerTransportState(cbt); got != client.CircuitBreakerHalfOpen {
+		t.Fatalf("state = %s, want half-open", got)
+	}
+
+	// Release slow request from generation 0; it must not trip the circuit back to open.
+	close(releaseSlow)
+	wg.Wait()
+	if got := client.CircuitBreakerTransportState(cbt); got != client.CircuitBreakerHalfOpen {
+		t.Fatalf("state after stale completion = %s, want half-open", got)
+	}
+}
+
+func TestCircuitBreakerTransport_PanicCountsAsFailure(t *testing.T) {
+	base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		panic("boom")
+	})
+
+	cbt := client.NewCircuitBreakerTransportWithOptions(base, client.CircuitBreakerOptions{
+		Threshold:    1,
+		ResetTimeout: 10 * time.Second,
+	})
+
+	req, _ := http.NewRequest(http.MethodGet, "http://example.com/v1/test", nil)
+	didPanic := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				didPanic = true
+			}
+		}()
+		_, _ = cbt.RoundTrip(req)
+	}()
+
+	if !didPanic {
+		t.Fatal("expected RoundTrip panic to propagate")
+	}
+	if got := client.CircuitBreakerTransportState(cbt); got != client.CircuitBreakerOpen {
+		t.Fatalf("state after panic = %s, want open", got)
+	}
+}

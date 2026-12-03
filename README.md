@@ -18,6 +18,8 @@ Sajberpank delivers hybrid semantic and keyword search with **Zero-Knowledge Bli
   - [Custom Client Options](#custom-client-options)
 - [Core Workflows & Examples](#core-workflows--examples)
   - [1. Register a Public Key for Blind Storage](#1-register-a-public-key-for-blind-storage)
+    - [CNSA 2.0 / FIPS-Aligned Configuration](#cnsa-20--fips-aligned-configuration)
+    - [Available Key Generators & Suite Constants](#available-key-generators--suite-constants)
   - [2. Ingesting Documents (Type-Safe Content)](#2-ingesting-documents-type-safe-content)
     - [A. Plain Text (`sajberpank.Text`)](#a-plain-text-sajberpanktext)
     - [B. Paginated Document (`sajberpank.Pages`)](#b-paginated-document-sajberpankpages)
@@ -43,12 +45,12 @@ Sajberpank delivers hybrid semantic and keyword search with **Zero-Knowledge Bli
 
 ## Features
 
-- **Zero-Knowledge Security**: End-to-end envelope encryption combining AES-256-GCM data encryption with Go 1.26+ standard library `crypto/hpke` key encapsulation (`DHKEM_X25519`, `DHKEM_P256`, and post-quantum `MLKEM768_X25519`).
-- **Type-Safe Ingestion Variants**: Go 1.27 constrained type union and generic options for document content (`sajberpank.Text`, `sajberpank.Pages`, `sajberpank.Sentences`, and `sajberpank.Sections`).
+- **Zero-Knowledge Security**: End-to-end envelope encryption combining AES-256-GCM data encryption with Go 1.27+ standard library `crypto/hpke` post-quantum hybrid key encapsulation (`MLKEM768_X25519` and CNSA 2.0 `MLKEM1024_P384`).
+- **Type-Safe Ingestion Variants**: Go 1.27 constrained type union and generic options for document content (`sajberpank.Text`, `sajberpank.Markdown`, `sajberpank.Pages`, `sajberpank.Sentences`, and `sajberpank.Sections`).
 - **Hybrid Retrieval**: Combines dense semantic vector similarity with sparse BM25 keyword search and temporal score decay.
 - **Similarity & Negative Recommendations**: Recommend similar documents with positive and negative reference examples.
 - **Zero External Dependencies**: Implemented strictly using the Go standard library for maximum security, performance, and minimal footprint.
-- **Developer-Friendly Ergonomics**: Direct decryption helpers (`res.DecryptText()`, `res.DecryptKeywords()`, `sajberpank.Keyring`, `client.Search.Keys.Rotate()`) and rich error diagnostics (`sajberpank.BadRequestError`).
+- **Developer-Friendly Ergonomics**: Direct decryption helpers (`res.DecryptAll()`, `res.DecryptText()`, `res.DecryptKeywords()`, `sajberpank.Keyring`, `client.Search.Keys.Rotate()`) and rich error diagnostics (`sajberpank.BadRequestError`).
 
 ---
 
@@ -114,10 +116,10 @@ import (
 )
 
 func main() {
-	stagingURL, _ := url.Parse("https://api-staging.sajberpank.rs")
+	projectXYZAPIURL, _ := url.Parse("https://project-xyz.api.sajberpank.rs")
 
 	customClient := sajberpank.New("sp_live_b4b8bd21_5bed2652220a8316580462963f3f84b9cfd06da2683da11x", &sajberpank.ClientOptions{
-		BaseURL: stagingURL,
+		BaseURL: projectXYZAPIURL,
 		HTTPClient: &http.Client{
 			Timeout: 10 * time.Second,
 		},
@@ -136,15 +138,15 @@ func main() {
 Before ingesting encrypted documents, generate an HPKE key pair locally and register only the **public key** with Sajberpank:
 
 ```go
-// 1. Generate an X25519 key pair locally
-privKey, pubKeyBytes, err := sajberpank.GenerateX25519Key()
+// 1. Generate a post-quantum hybrid ML-KEM-768/X25519 key pair locally
+privKey, pubKeyBytes, err := sajberpank.GenerateKey()
 if err != nil {
 	log.Fatalf("generate key pair: %v", err)
 }
 
 // 2. Upload ONLY the public key to Sajberpank
 key, err := apiClient.Search.Keys.Add(ctx, sajberpank.AddKeyOptions{
-	Name:      "primary-x25519-key",
+	Name:      "primary-key",
 	PublicKey: pubKeyBytes,
 })
 if err != nil {
@@ -154,11 +156,41 @@ if err != nil {
 fmt.Printf("Registered public key %q (KEM: %s, AEAD: %s)\n", key.Name, key.KEM, key.AEAD)
 ```
 
+#### CNSA 2.0 / FIPS-Aligned Configuration
+
+By default, `GenerateKey()` and `Search.Keys.Add()` use `sajberpank.HPKEKEMMLKEM768X25519` with `sajberpank.HPKEKDFHKDFSHA256` and `sajberpank.HPKEAEADChaCha20Poly1305`. For workloads requiring CNSA 2.0 / FIPS-aligned algorithms, generate an `ML-KEM-1024/P-384` key pair and specify the typed cipher suite constants explicitly when registering the public key:
+
+```go
+privKey, pubKeyBytes, err := sajberpank.GenerateMLKEM1024P384Key()
+if err != nil {
+	log.Fatalf("generate key pair: %v", err)
+}
+
+key, err := apiClient.Search.Keys.Add(ctx, sajberpank.AddKeyOptions{
+	Name:      "cnsa-key",
+	PublicKey: pubKeyBytes,
+	KEM:       sajberpank.HPKEKEMMLKEM1024P384,
+	KDF:       sajberpank.HPKEKDFHKDFSHA384, // or sajberpank.HPKEKDFHKDFSHA512
+	AEAD:      sajberpank.HPKEAEADAES256GCM,
+})
+```
+
+During search and key rotation, decryption automatically selects the `KDF` and `AEAD` parameters returned in `KeyEnvelope`—no extra options are needed on `DecryptAll`, `DecryptText`, `DecryptFields`, `DecryptReferences`, `DecryptKeywords`, or `Keyring.DecryptAll`/`Keyring.DecryptText`/`Keyring.DecryptKeywords`.
+
+#### Available Key Generators & Suite Constants
+
+| Parameter | Values | Default |
+| --- | --- | --- |
+| Key Generators | `GenerateKey()`, `GenerateMLKEM768X25519Key()`, `GenerateMLKEM1024P384Key()` | `GenerateKey()` (`MLKEM768_X25519`) |
+| `HPKEKEM` | `HPKEKEMMLKEM768X25519`, `HPKEKEMMLKEM1024P384` | `HPKEKEMMLKEM768X25519` |
+| `HPKEKDF` | `HPKEKDFHKDFSHA256`, `HPKEKDFHKDFSHA384`, `HPKEKDFHKDFSHA512` | `HPKEKDFHKDFSHA256` |
+| `HPKEAEAD` | `HPKEAEADChaCha20Poly1305`, `HPKEAEADAES256GCM` | `HPKEAEADChaCha20Poly1305` |
+
 ---
 
 ### 2. Ingesting Documents (Type-Safe Content)
 
-The client enforces compile-time type constraints via generic `sajberpank.DocumentOptions[C sajberpank.Content]` and the `sajberpank.Content` type union (`Text | Pages | Sentences | Sections`):
+The client enforces compile-time type constraints via generic `sajberpank.DocumentOptions[C sajberpank.Content]` and the `sajberpank.Content` type union (`Text | Markdown | Pages | Sentences | Sections`):
 
 #### A. Plain Text (`sajberpank.Text`)
 
@@ -169,7 +201,7 @@ result, err := apiClient.Search.Documents.Add(ctx, sajberpank.DocumentOptions[sa
 	Namespace:    "legal-corp",
 	Category:     "contracts",
 	ID:           "CTR-2026-001",
-	KeyName:      "primary-x25519-key",
+	KeyName:      "primary-key",
 	Content:      sajberpank.Text("Commercial General Liability coverage covering bodily injury and property damage worldwide."),
 	DocumentTime: &docTimestamp,
 	Fields: map[string]sajberpank.FieldValue{
@@ -190,7 +222,7 @@ result, err := apiClient.Search.Documents.Add(ctx, sajberpank.DocumentOptions[sa
 	Namespace: "legal-corp",
 	Category:  "filings",
 	ID:        "FIL-2026-902",
-	KeyName:   "primary-x25519-key",
+	KeyName:   "primary-key",
 	Content: sajberpank.Pages{
 		{
 			PageNumber: 1,
@@ -215,7 +247,7 @@ result, err := apiClient.Search.Documents.Add(ctx, sajberpank.DocumentOptions[sa
 	Namespace: "legal-corp",
 	Category:  "opinions",
 	ID:        "OPN-2026-441",
-	KeyName:   "primary-x25519-key",
+	KeyName:   "primary-key",
 	Content: sajberpank.Sentences{
 		{
 			Text:       "The court held that indemnification clauses must be explicitly stated in the agreement.",
@@ -244,7 +276,7 @@ result, err := apiClient.Search.Documents.Add(ctx, sajberpank.DocumentOptions[sa
 	Namespace: "legal-corp",
 	Category:  "contracts",
 	ID:        "CTR-2026-902",
-	KeyName:   "primary-x25519-key",
+	KeyName:   "primary-key",
 	Content: sajberpank.Sections{
 		{
 			Text:      "Term and Termination: This agreement shall take effect on January 1, 2026.",
@@ -271,7 +303,7 @@ result, err := apiClient.Search.Documents.Add(ctx, sajberpank.DocumentOptions[sa
 	Namespace: "legal-corp",
 	Category:  "contracts",
 	ID:        "CTR-2026-001",
-	KeyName:   "primary-x25519-key",
+	KeyName:   "primary-key",
 	Content:   sajberpank.Text("Updated Commercial General Liability coverage covering bodily injury and property damage worldwide."),
 	Overwrite: new(true),
 })
@@ -324,49 +356,35 @@ if err != nil {
 	log.Fatalf("search query failed: %v", err)
 }
 
-// Option A: Direct string decryption with standard default cipher suite
-for i, res := range resp.Results {
-	decryptedText, err := res.DecryptText(privKey)
+// Option A: Single-call decryption of text, fields, references, and keywords
+// (decapsulates the result's KeyEnvelope once instead of repeating HPKE per field).
+// Individual helpers (DecryptText, DecryptFields, DecryptReferences, DecryptKeywords)
+// are also available when only a single payload is needed.
+for i := range resp.Results {
+	res := &resp.Results[i]
+	decrypted, err := res.DecryptAll(privKey)
 	if err != nil {
 		log.Printf("failed to decrypt result %d: %v", i, err)
 		continue
 	}
 
 	fmt.Printf("[%d] ID: %s (Score: %.4f, Pages: %v)\n", i+1, res.ID, res.Score, res.Pages)
-	fmt.Printf("    Content: %s\n", decryptedText)
-
-	// Decrypt result-level matched keywords
-	keywords, err := res.DecryptKeywords(privKey)
-	if err != nil {
-		log.Printf("failed to decrypt keywords: %v", err)
-	}
-	fmt.Printf("    Matched keywords: %v\n", keywords)
-
-	// Decrypt document references
-	references, err := res.DecryptReferences(privKey)
-	if err != nil {
-		log.Printf("failed to decrypt references: %v", err)
-	}
-	fmt.Printf("    Matched references: %v\n", references)
-
-	// Decrypt custom encrypted fields
-	fields, err := res.DecryptFields(privKey)
-	if err != nil {
-		log.Printf("failed to decrypt fields: %v", err)
-	}
-	for fieldName, fieldVal := range fields {
+	fmt.Printf("    Content: %s\n", decrypted.Text)
+	fmt.Printf("    Matched keywords: %v\n", decrypted.Keywords)
+	fmt.Printf("    Matched references: %v\n", decrypted.References)
+	for fieldName, fieldVal := range decrypted.Fields {
 		fmt.Printf("    Field %s = %s\n", fieldName, fieldVal)
 	}
 }
 
-// Option B: Decryption with custom HPKE cipher suite parameters (and optional info binding)
+// Option B: Explicit HPKE cipher suite and key ID pinning
 kdf := hpke.HKDFSHA256()
-aead := hpke.AES256GCM() // or hpke.ChaCha20Poly1305(), hpke.AES128GCM()
+aead := hpke.AES256GCM() // or hpke.ChaCha20Poly1305()
 
 for _, res := range resp.Results {
 	decryptedText, err := res.DecryptText(privKey,
 		sajberpank.WithSuite(kdf, aead),
-		// sajberpank.WithInfo([]byte("custom-info")), // optional context binding
+		// sajberpank.WithExpectedKeyID("my-key"), // optional key ID pinning
 	)
 	if err != nil {
 		log.Printf("failed to decrypt %s: %v", res.ID, err)
@@ -403,7 +421,7 @@ func main() {
 	apiClient := sajberpank.New("sp_live_b4b8bd21_5bed2652220a8316580462963f3f84b9cfd06da2683da11x", nil)
 
 	// Load your recipient private key (e.g. from environment or secret manager)
-	privKey, _, err := sajberpank.GenerateX25519Key()
+	privKey, _, err := sajberpank.GenerateKey()
 	if err != nil {
 		log.Fatalf("generate key: %v", err)
 	}
@@ -506,24 +524,22 @@ For multi-tenant collections or key rotation periods where search results contai
 ```go
 // Configure private keys indexed by their registered KeyID
 ring := sajberpank.Keyring{
-	"primary-x25519-key": privKey1,
-	"backup-x25519-key":  privKey2,
+	"primary-key": privKey1,
+	"backup-key":  privKey2,
 }
 
-for _, res := range resp.Results {
-	if res.EncryptedText != nil && res.KeyEnvelope != nil {
-		symKey, err := ring.Decrypt(res.KeyEnvelope)
-		if err != nil {
-			log.Printf("failed to decrypt key for %s: %v", res.ID, err)
-			continue
-		}
-		plaintext, err := res.EncryptedText.Decrypt(symKey)
-		if err != nil {
-			log.Printf("failed to decrypt payload for %s: %v", res.ID, err)
-			continue
-		}
-		fmt.Printf("[%s] %s\n", res.ID, string(plaintext))
+for i := range resp.Results {
+	res := &resp.Results[i]
+	// DecryptAll decapsulates the document KeyEnvelope once and resolves each keyword envelope's
+	// KeyID independently from the keyring (useful mid-rotation when keys span old and new keys).
+	// Use ring.DecryptText / ring.DecryptFields / ring.DecryptReferences / ring.DecryptKeywords
+	// if you only need a subset of fields.
+	decrypted, err := ring.DecryptAll(res)
+	if err != nil {
+		log.Printf("failed to decrypt result %s: %v", res.ID, err)
+		continue
 	}
+	fmt.Printf("[%s] %s (keywords: %v)\n", res.ID, decrypted.Text, decrypted.Keywords)
 }
 ```
 
@@ -536,7 +552,7 @@ When rotating or retiring encryption keys, `client.Search.Keys.Rotate` migrates 
 #### How It Works
 1. The server streams batches of document and keyword key envelopes to the client.
 2. The client unwraps each point's 32-byte symmetric key locally in memory using `OldPrivateKey`.
-3. The client re-encrypts the symmetric key using the public key of `NewKeyName` (automatically fetched and resolved from the Sajberpank API).
+3. The client verifies the server-registered `NewKeyName` public key matches the caller's local `NewPublicKey` and re-encrypts the symmetric key directly to `NewPublicKey`.
 4. The client submits updated key envelopes back to the server in atomic batches.
 
 > [!NOTE]
@@ -550,14 +566,14 @@ When rotating or retiring encryption keys, `client.Search.Keys.Rotate` migrates 
 
 ```go
 // Step 1: Generate your new key pair locally
-newPrivKey, newPubKeyBytes, err := sajberpank.GenerateX25519Key()
+newPrivKey, newPubKeyBytes, err := sajberpank.GenerateKey()
 if err != nil {
 	log.Fatalf("generate new key: %v", err)
 }
 
 // Step 2: Register ONLY the new public key with Sajberpank
 _, err = apiClient.Search.Keys.Add(ctx, sajberpank.AddKeyOptions{
-	Name:      "new-x25519-key",
+	Name:      "new-key",
 	PublicKey: newPubKeyBytes,
 })
 if err != nil {
@@ -566,16 +582,17 @@ if err != nil {
 
 // Step 3: During migration, configure Keyring with BOTH keys so live searches succeed
 ring := sajberpank.Keyring{
-	"old-x25519-key": oldPrivKey,
-	"new-x25519-key": newPrivKey,
+	"old-key": oldPrivKey,
+	"new-key": newPrivKey,
 }
 _ = ring
 
 // Step 4: Run Rotate to migrate all documents and keywords from old key to new key
 result, err := apiClient.Search.Keys.Rotate(ctx, sajberpank.RotateOptions{
-	OldKeyName:    "old-x25519-key",
-	NewKeyName:    "new-x25519-key",
+	OldKeyName:    "old-key",
+	NewKeyName:    "new-key",
 	OldPrivateKey: oldPrivKey,
+	NewPublicKey:  newPubKeyBytes,
 	ProgressCallback: func(updatedCount int) {
 		fmt.Printf("Re-encrypted %d entries...\n", updatedCount)
 	},
@@ -586,7 +603,7 @@ if err != nil {
 fmt.Printf("Key rotation complete! Total entries migrated: %d\n", result.UpdatedCount)
 
 // Step 5: After rotation finishes, delete the old public key from Sajberpank
-if err := apiClient.Search.Keys.Delete(ctx, "old-x25519-key"); err != nil {
+if err := apiClient.Search.Keys.Delete(ctx, "old-key"); err != nil {
 	log.Fatalf("delete old key: %v", err)
 }
 ```
@@ -631,7 +648,7 @@ _, err := apiClient.Search.Documents.Add(ctx, sajberpank.DocumentOptions[sajberp
 	Namespace: "legal-corp",
 	Category:  "contracts",
 	ID:        "CTR-001",
-	KeyName:   "primary-x25519-key",
+	KeyName:   "primary-key",
 	Content:   sajberpank.Text("Example contract text"),
 })
 if err != nil {

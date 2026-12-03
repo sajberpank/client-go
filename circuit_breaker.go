@@ -43,6 +43,7 @@ type circuitBreaker struct {
 	isFailure           func(resp *http.Response, err error) bool
 	onStateChange       func(from, to circuitBreakerState)
 
+	generation        uint64
 	failures          int
 	halfOpenRequests  int
 	halfOpenSuccesses int
@@ -83,6 +84,8 @@ func newCircuitBreaker(opts circuitBreakerOptions) *circuitBreaker {
 	}
 }
 
+var errTransportPanic = errors.New("transport panic")
+
 func defaultIsFailure(resp *http.Response, err error) bool {
 	if err != nil {
 		return !errors.Is(err, context.Canceled)
@@ -91,6 +94,13 @@ func defaultIsFailure(resp *http.Response, err error) bool {
 }
 
 func (cb *circuitBreaker) allow() (func(resp *http.Response, err error), error) {
+	var notify func()
+	defer func() {
+		if notify != nil {
+			notify()
+		}
+	}()
+
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
 
@@ -98,10 +108,7 @@ func (cb *circuitBreaker) allow() (func(resp *http.Response, err error), error) 
 
 	if cb.state == circuitBreakerOpen {
 		if now.Sub(cb.openedAt) >= cb.resetTimeout {
-			notify := cb.transitionTo(circuitBreakerHalfOpen, now)
-			if notify != nil {
-				defer notify()
-			}
+			notify = cb.transitionTo(circuitBreakerHalfOpen, now)
 		} else {
 			return nil, ErrServiceUnavailable
 		}
@@ -112,28 +119,45 @@ func (cb *circuitBreaker) allow() (func(resp *http.Response, err error), error) 
 			return nil, ErrServiceUnavailable
 		}
 		cb.halfOpenRequests++
-		return cb.makeDoneFunc(), nil
+		return cb.makeDoneFunc(cb.generation), nil
 	}
 
-	return cb.makeDoneFunc(), nil
+	return cb.makeDoneFunc(cb.generation), nil
 }
 
-func (cb *circuitBreaker) makeDoneFunc() func(resp *http.Response, err error) {
+func (cb *circuitBreaker) makeDoneFunc(gen uint64) func(resp *http.Response, err error) {
 	var once sync.Once
 	return func(resp *http.Response, err error) {
 		once.Do(func() {
-			cb.finishRequest(resp, err)
+			cb.finishRequest(gen, resp, err)
 		})
 	}
 }
 
-func (cb *circuitBreaker) finishRequest(resp *http.Response, err error) {
+func (cb *circuitBreaker) finishRequest(gen uint64, resp *http.Response, err error) {
+	var notify func()
+	defer func() {
+		if notify != nil {
+			notify()
+		}
+	}()
+
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
 
+	if gen != cb.generation {
+		return
+	}
+
+	if errors.Is(err, context.Canceled) {
+		if cb.state == circuitBreakerHalfOpen && cb.halfOpenRequests > 0 {
+			cb.halfOpenRequests--
+		}
+		return
+	}
+
 	failed := cb.isFailure(resp, err)
 	now := time.Now()
-	var notify func()
 
 	switch cb.state {
 	case circuitBreakerClosed:
@@ -158,10 +182,6 @@ func (cb *circuitBreaker) finishRequest(resp *http.Response, err error) {
 
 	case circuitBreakerOpen:
 	}
-
-	if notify != nil {
-		defer notify()
-	}
 }
 
 func (cb *circuitBreaker) transitionTo(newState circuitBreakerState, now time.Time) func() {
@@ -170,6 +190,7 @@ func (cb *circuitBreaker) transitionTo(newState circuitBreakerState, now time.Ti
 	}
 	oldState := cb.state
 	cb.state = newState
+	cb.generation++
 	cb.lastStateChange = now
 
 	switch newState {
@@ -258,8 +279,15 @@ func (t *circuitBreakerTransport) RoundTrip(req *http.Request) (resp *http.Respo
 	if cbErr != nil {
 		return nil, cbErr
 	}
+	completed := false
 	defer func() {
+		if !completed {
+			done(nil, errTransportPanic)
+			return
+		}
 		done(resp, err)
 	}()
-	return t.transport.RoundTrip(req)
+	resp, err = t.transport.RoundTrip(req)
+	completed = true
+	return resp, err
 }

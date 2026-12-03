@@ -72,7 +72,12 @@ func (m *Markdown) UnmarshalJSON(data []byte) error {
 	}
 
 	if trimmed[0] == '"' {
-		return json.Unmarshal(trimmed, &m.Content)
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		*m = Markdown{Content: s}
+		return nil
 	}
 
 	type alias struct {
@@ -248,24 +253,28 @@ func toSectionBodies(sections []Section) []sectionBody {
 
 // Add ingests and seals a document under the specified namespace and category.
 func (s *DocumentsService) Add[C Content](ctx context.Context, o DocumentOptions[C]) (*AddDocumentResult, error) {
-	if strings.TrimSpace(o.Namespace) == "" {
+	namespace := strings.TrimSpace(o.Namespace)
+	if namespace == "" {
 		return nil, ErrInvalidNamespace
 	}
-	if strings.TrimSpace(o.Category) == "" {
+	category := strings.TrimSpace(o.Category)
+	if category == "" {
 		return nil, ErrInvalidCategory
 	}
-	if strings.TrimSpace(o.ID) == "" {
+	id := strings.TrimSpace(o.ID)
+	if id == "" {
 		return nil, ErrInvalidDocumentID
 	}
-	if strings.TrimSpace(o.KeyName) == "" {
+	keyName := strings.TrimSpace(o.KeyName)
+	if keyName == "" {
 		return nil, ErrInvalidKeyName
 	}
 
 	body := addDocumentRequestBody{
-		Namespace:       o.Namespace,
-		Category:        o.Category,
-		ID:              o.ID,
-		KeyName:         o.KeyName,
+		Namespace:       namespace,
+		Category:        category,
+		ID:              id,
+		KeyName:         keyName,
 		DocumentTime:    o.DocumentTime,
 		Fields:          o.Fields,
 		WithoutKeywords: o.WithoutKeywords,
